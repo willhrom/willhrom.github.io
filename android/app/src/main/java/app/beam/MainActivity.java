@@ -1016,13 +1016,13 @@ public class MainActivity extends Activity implements Beam.Listener {
     nameRow.addView(Ui.text(this, "Name", 15, Ui.TEXT, false));
     nameRow.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
     addRow(dev, nameRow);
-    Switch on = switchRow(dev, "radio", "Stay reachable when Beam is closed", "Beam always works while it's open", beam.prefs.enabled);
+    Switch on = switchRow(dev, "radio", "Stay reachable when Beam is closed", null, beam.prefs.enabled);
     on.setOnCheckedChangeListener((v, isOn) -> {
       beam.prefs.enabled = isOn;
       beam.prefs.save();
       if (isOn) BeamService.start(this); else BeamService.stop(this);
     });
-    navRow(dev, "receive", "Receiving", receivingSummary(), false, v -> { self[0].dismiss(); receivingPage(); });
+    navRow(dev, "receive", "Receiving", null, false, v -> { self[0].dismiss(); receivingPage(); });
     int pairedN = beam.prefs.paired.size();
     navRow(dev, "pair", "Paired devices", pairedN > 0 ? pairedN + " paired" : "Send with someone else's device", false, v -> { self[0].dismiss(); pairedPage(); });
     l.addView(dev);
@@ -1030,8 +1030,8 @@ public class MainActivity extends Activity implements Beam.Listener {
     // Help
     l.addView(label("Help"));
     LinearLayout help = group();
-    navRow(help, "history", "Transfer history", "What this phone sent and received", false, v -> { self[0].dismiss(); showHistory(); });
-    navRow(help, "test", "Test connection", "Server, relay and your devices", false, v -> { self[0].dismiss(); new ConnTest(this, beam).show(); });
+    navRow(help, "history", "Transfer history", null, false, v -> { self[0].dismiss(); showHistory(); });
+    navRow(help, "test", "Test connection", null, false, v -> { self[0].dismiss(); new ConnTest(this, beam).show(); });
     boolean newer = Updater.available != null && Updater.available.version > Updater.current();
     navRow(help, "update", newer ? "Install version 1.0." + Updater.available.version : "Check for updates", "Version 1.0." + Updater.current(), false, v -> {
       if (Updater.available != null && Updater.available.version > Updater.current()) { self[0].dismiss(); startActivity(new Intent(this, UpdateActivity.class)); }
@@ -1048,11 +1048,6 @@ public class MainActivity extends Activity implements Beam.Listener {
       String n = Beam.trim(name.getText().toString());
       if (!n.isEmpty() && !n.equals(beam.prefs.name)) { beam.prefs.name = n; beam.prefs.save(); beam.updateServer(); }
     });
-  }
-
-  private String receivingSummary() {
-    String where = beam.prefs.saveTree != null ? beam.prefs.saveTreeName : "Downloads/Beam";
-    return (beam.prefs.galleryMedia ? "Photos to gallery, files to " : "Saves to ") + where + ". Auto-accept " + (beam.prefs.autoAccept ? "on" : "off");
   }
 
   /** A Settings page: scrolling content with Done, and a "‹ Settings" back button on sub-pages. */
