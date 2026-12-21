@@ -34,9 +34,10 @@ public class MainActivity extends Activity implements Beam.Listener {
   private Beam beam;
   private GridLayout peersGrid;
   private TextView status, empty;
-  private android.widget.Button manyBtn;
+  private View manyBtn, statusDot, devicesHead;
+  private TextView offlineHead;
+  private GridLayout offlineGrid;
   private LinearLayout transfers;
-  private String peersKey = "";
   // Views kept between redraws, so animations aren't cut short and progress updates are cheap.
   private final java.util.Map<String, LinearLayout> bubbles = new java.util.HashMap<>();
   private final java.util.Map<String, String> bubbleKeys = new java.util.HashMap<>();
@@ -125,6 +126,8 @@ public class MainActivity extends Activity implements Beam.Listener {
 
   @Override protected void onDestroy() {
     if (signInDialog != null) { signInDialog.dismiss(); signInDialog = null; }
+    if (incomingDialog != null) { incomingDialog.dismiss(); incomingDialog = null; }
+    beam.main.removeCallbacks(idleCheck);
     for (android.animation.ValueAnimator ra : radarAnims) ra.cancel();
     if (pulseAnim != null) pulseAnim.cancel();
     super.onDestroy();
@@ -136,12 +139,17 @@ public class MainActivity extends Activity implements Beam.Listener {
     if (!beam.prefs.enabled && !BeamService.running) stopWhenIdle();
   }
 
-  private void stopWhenIdle() {
-    beam.main.postDelayed(() -> {
-      if (beam.prefs.enabled || BeamService.running || hasWindowFocus()) return;
-      for (Transfer t : beam.tx.values()) if (t.active() && !Transfer.ASKING.equals(t.state)) { stopWhenIdle(); return; }
+  // One check at a time (leaving the app repeatedly used to stack up several), and none once this screen is gone.
+  private final Runnable idleCheck = new Runnable() {
+    @Override public void run() {
+      if (isDestroyed() || beam.prefs.enabled || BeamService.running || hasWindowFocus()) return;
+      for (Transfer t : beam.tx.values()) if (t.active() && !Transfer.ASKING.equals(t.state)) { beam.main.postDelayed(this, 5000); return; }
       beam.stop();
-    }, 5000);
+    }
+  };
+  private void stopWhenIdle() {
+    beam.main.removeCallbacks(idleCheck);
+    beam.main.postDelayed(idleCheck, 5000);
   }
 
   @Override protected void onPause() {
@@ -163,23 +171,59 @@ public class MainActivity extends Activity implements Beam.Listener {
     root.setPadding(p, p, p, p);
     sv.addView(root);
 
+    // Header: the name, then a round settings button.
     LinearLayout head = Ui.row(this);
-    TextView title = Ui.text(this, "Beam", 24, Ui.TEXT, true);
+    TextView title = Ui.text(this, "Beam", 28, Ui.TEXT, true);
+    title.setLetterSpacing(-0.01f);
     head.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-    head.addView(Ui.button(this, "Settings", 0x18FFFFFF, Ui.TEXT, v -> showSettings()));
+    android.widget.FrameLayout gear = new android.widget.FrameLayout(this);
+    android.graphics.drawable.GradientDrawable gg = new android.graphics.drawable.GradientDrawable();
+    gg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+    gg.setColor(0x14FFFFFF);
+    gear.setBackground(gg);
+    android.widget.ImageView gi = new android.widget.ImageView(this);
+    gi.setImageResource(R.drawable.ic_gear);
+    gi.setImageTintList(android.content.res.ColorStateList.valueOf(Ui.TEXT));
+    gear.addView(gi, new android.widget.FrameLayout.LayoutParams(Ui.dp(this, 22), Ui.dp(this, 22), Gravity.CENTER));
+    gear.setContentDescription("Settings");
+    gear.setOnClickListener(v -> showSettings());
+    Fx.squishOnTouch(gear);
+    head.addView(gear, Ui.lp(Ui.dp(this, 44), Ui.dp(this, 44)));
     root.addView(head);
 
-    status = Ui.text(this, "", 13, Ui.DIM, false);
-    root.addView(status, Ui.margins(this, -1, -2, 0, 6, 0, 0));
-    manyBtn = Ui.button(this, "Send to several devices", 0x18FFFFFF, Ui.TEXT, v -> chooseWhatMany());
-    manyBtn.setVisibility(View.GONE);
-    root.addView(manyBtn, Ui.margins(this, -2, -2, 0, 10, 0, 0));
+    // Status: a small dot (green online, amber connecting, grey signed out) and one short line.
+    LinearLayout st = Ui.row(this);
+    st.setGravity(Gravity.TOP);
+    statusDot = new View(this);
+    st.addView(statusDot, Ui.margins(this, Ui.dp(this, 8), Ui.dp(this, 8), 1, 6, 8, 0));
+    status = Ui.text(this, "", 14, Ui.DIM, false);
+    st.addView(status, new LinearLayout.LayoutParams(0, -2, 1));
+    root.addView(st, Ui.margins(this, -1, -2, 0, 4, 0, 0));
+
+    // "Devices" heading, with "Send to several" as a quiet link on the right.
+    LinearLayout dh = Ui.row(this);
+    dh.addView(sectionLabel("Devices"), new LinearLayout.LayoutParams(0, -2, 1));
+    TextView many = Ui.text(this, "Send to several", 14, Ui.ACCENT2, true);
+    many.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), 0, Ui.dp(this, 8));
+    many.setOnClickListener(v -> chooseWhatMany());
+    many.setVisibility(View.GONE);
+    manyBtn = many;
+    dh.addView(many);
+    devicesHead = dh;
+    root.addView(dh, Ui.margins(this, -1, -2, 0, 26, 0, 4));
 
     peersGrid = new GridLayout(this);
     peersGrid.setColumnCount(3);
-    LinearLayout.LayoutParams gp = Ui.margins(this, -1, -2, 0, 28, 0, 8); // full width: the three columns share it
+    LinearLayout.LayoutParams gp = Ui.margins(this, -1, -2, 0, 4, 0, 8); // full width: the three columns share it
     gp.gravity = Gravity.CENTER_HORIZONTAL;
     root.addView(peersGrid, gp);
+
+    // My devices that aren't on right now, in their own quieter section.
+    offlineHead = sectionLabel("Offline");
+    root.addView(offlineHead, Ui.margins(this, -1, -2, 0, 18, 0, 4));
+    offlineGrid = new GridLayout(this);
+    offlineGrid.setColumnCount(3);
+    root.addView(offlineGrid, Ui.margins(this, -1, -2, 0, 4, 0, 8));
 
     // "Looking for devices": rings keep spreading out of a dot, like the web app's sonar.
     // The sonar and its text sit in the middle of the empty space.
@@ -281,9 +325,13 @@ public class MainActivity extends Activity implements Beam.Listener {
           .setNegativeButton("Later", null).show();
     }
     status.setText(beam.needLogin ? "Sign in to use Beam"
-        : !beam.online ? (beam.nearby.usable() ? "No internet · offline sharing with nearby phones" : "Connecting…")
-        : "Visible as " + beam.prefs.name + " · My devices"
-          + (beam.prefs.enabled ? "" : "\nOnly while Beam is open. To receive when it's closed, turn on \"Stay reachable\" in Settings."));
+        : !beam.online ? (beam.nearby.usable() ? "No internet · sharing with nearby phones" : "Connecting…")
+        : "Online as " + beam.prefs.name
+          + (beam.prefs.enabled ? "" : "\nOnly while Beam is open. Turn on \"Stay reachable\" in Settings to receive when it's closed."));
+    android.graphics.drawable.GradientDrawable sd = new android.graphics.drawable.GradientDrawable();
+    sd.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+    sd.setColor(beam.needLogin ? Ui.DIM : beam.online ? Ui.GOOD : beam.nearby.usable() ? Ui.ACCENT2 : 0xFFFFC857);
+    statusDot.setBackground(sd);
 
     // peers: each bubble is rebuilt only when something about that device changed
     List<Beam.Peer> all = beam.allPeers();
@@ -293,7 +341,7 @@ public class MainActivity extends Activity implements Beam.Listener {
     for (Beam.Peer p : all) {
       ids.add(p.id);
       boolean mine = beam.prefs.paired.containsKey(p.id) || p.mine;
-      String k = p.name + "|" + noteFor(p) + "|" + mine + "|" + beam.isOfflineOnly(p.id) + "|" + p.kind + "|" + beam.isFav(p.id);
+      String k = p.name + "|" + noteFor(p) + "|" + mine + "|" + beam.isOfflineOnly(p.id) + "|" + p.kind + "|" + p.form + "|" + p.model + "|" + p.look + "|" + beam.isFav(p.id);
       LinearLayout b = bubbles.get(p.id);
       if (b == null || !k.equals(bubbleKeys.get(p.id))) {
         b = Ui.peerBubble(this, p, mine, noteFor(p), beam.isOfflineOnly(p.id));
@@ -306,36 +354,33 @@ public class MainActivity extends Activity implements Beam.Listener {
       if (peersSeen.add(p.id)) Fx.popIn(b, fresh++);
       want.add(b);
     }
-    // My account's devices that are offline: dimmed, after the ones I can send to.
+    // My account's devices that are offline: dimmed, in their own section below.
+    List<View> wantOff = new ArrayList<>();
     for (Beam.Peer p : beam.offline) {
       if (ids.contains(p.id)) continue;
       ids.add(p.id);
-      String k = "off|" + p.name + "|" + p.kind + "|" + beam.isFav(p.id);
+      String k = "off|" + p.name + "|" + p.kind + "|" + p.form + "|" + p.model + "|" + p.look + "|" + beam.isFav(p.id);
       LinearLayout b = bubbles.get(p.id);
       if (b == null || !k.equals(bubbleKeys.get(p.id))) {
         b = Ui.offlineBubble(this, p);
         if (beam.isFav(p.id)) Ui.addStar(this, b);
-        b.setAlpha(0.5f);
+        b.setAlpha(0.55f);
         b.setOnClickListener(v -> offlineDevice(p));
         bubbles.put(p.id, b);
         bubbleKeys.put(p.id, k);
       }
       if (peersSeen.add(p.id)) Fx.popIn(b, fresh++);
-      want.add(b);
+      wantOff.add(b);
     }
     bubbles.keySet().retainAll(ids);
     bubbleKeys.keySet().retainAll(ids);
     peersSeen.retainAll(ids);
-    if (!sameChildren(peersGrid, want)) {
-      peersGrid.removeAllViews();
-      for (View v : want) {
-        Fx.detach(v);
-        // Three equal columns that always fit the screen.
-        GridLayout.LayoutParams glp = new GridLayout.LayoutParams(GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED, 1f));
-        glp.width = 0;
-        peersGrid.addView(v, glp);
-      }
-    }
+    fillGrid(peersGrid, want);
+    fillGrid(offlineGrid, wantOff);
+    devicesHead.setVisibility(want.isEmpty() ? View.GONE : View.VISIBLE);
+    peersGrid.setVisibility(want.isEmpty() ? View.GONE : View.VISIBLE);
+    offlineHead.setVisibility(wantOff.isEmpty() ? View.GONE : View.VISIBLE);
+    offlineGrid.setVisibility(wantOff.isEmpty() ? View.GONE : View.VISIBLE);
     empty.setVisibility(all.isEmpty() ? View.VISIBLE : View.GONE);
     emptyBox.setVisibility(all.isEmpty() && beam.offline.isEmpty() ? View.VISIBLE : View.GONE);
     boolean looking = all.isEmpty() && (beam.online || beam.nearby.usable());
@@ -404,11 +449,9 @@ public class MainActivity extends Activity implements Beam.Listener {
           Fx.bounce(circle);
           View badge = c.findViewWithTag("badge");
           Fx.bounce(badge);
-          final View target = t.incoming || circle == null ? badge : circle;
-          final int n = t.incoming ? 18 : 12;
-          beam.main.postDelayed(() -> Fx.burst(overlay, target, n), 60);
-          if (t.incoming) beam.main.postDelayed(() -> Fx.confetti(overlay, 46), 120);
-          else beam.main.postDelayed(() -> Fx.rise(overlay, circle, "Sent"), 120);
+          // Done: a green check pops onto the device it was with. No confetti.
+          final View target = circle != null ? circle : badge;
+          beam.main.postDelayed(() -> Fx.check(overlay, target), 80);
         } else if (Transfer.FAILED.equals(t.state) && !Transfer.ASKING.equals(prev)) {
           Fx.shake(c);
         }
@@ -444,6 +487,39 @@ public class MainActivity extends Activity implements Beam.Listener {
     if (g.getChildCount() != want.size()) return false;
     for (int i = 0; i < want.size(); i++) if (g.getChildAt(i) != want.get(i)) return false;
     return true;
+  }
+
+  /** Three equal columns that always fit the screen; rebuilt only when the devices in it change. */
+  private void fillGrid(GridLayout grid, List<View> want) {
+    int spacers = (3 - want.size() % 3) % 3;
+    if (grid.getChildCount() == want.size() + spacers) {
+      boolean same = true;
+      for (int i = 0; i < want.size() && same; i++) same = grid.getChildAt(i) == want.get(i);
+      if (same) return;
+    }
+    grid.removeAllViews();
+    for (View v : want) {
+      Fx.detach(v);
+      GridLayout.LayoutParams glp = new GridLayout.LayoutParams(GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED, 1f));
+      glp.width = 0;
+      glp.setMargins(0, 0, 0, Ui.dp(this, 10));
+      grid.addView(v, glp);
+    }
+    // Keep a partly filled last row lined up to the columns (empty spacers fill the rest).
+    for (int i = 0; i < spacers; i++) {
+      View spacer = new View(this);
+      GridLayout.LayoutParams glp = new GridLayout.LayoutParams(GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED, 1f));
+      glp.width = 0;
+      glp.height = 1;
+      grid.addView(spacer, glp);
+    }
+  }
+
+  /** A small grey heading above a group of devices. */
+  private TextView sectionLabel(String s) {
+    TextView t = Ui.text(this, s.toUpperCase(java.util.Locale.ROOT), 12, Ui.DIM, true);
+    t.setLetterSpacing(0.08f);
+    return t;
   }
 
   private String noteFor(Beam.Peer p) {
@@ -547,11 +623,6 @@ public class MainActivity extends Activity implements Beam.Listener {
     return c;
   }
 
-  private static boolean hasFiles(Transfer t) {
-    for (Transfer.Item i : t.items) if (!i.text) return true;
-    return false;
-  }
-
   private static String stateText(String s) {
     switch (s) {
       case Transfer.PREPARING: return "Preparing…";
@@ -605,35 +676,104 @@ public class MainActivity extends Activity implements Beam.Listener {
   private void chooseWhat(String peerId) {
     Beam.Peer p = beam.peer(peerId);
     if (p == null) return;
-    boolean fav = beam.isFav(peerId);
-    Ui.dialog(this).setCustomTitle(Ui.title(this, "Send to " + p.name))
-        .setNeutralButton(fav ? "★ Unpin" : "☆ Pin to top", (d, w) -> {
-          beam.toggleFav(peerId);
-          Toast.makeText(this, p.name + (fav ? " unpinned" : " pinned to the top"), Toast.LENGTH_SHORT).show();
-        })
-        .setItems(new String[] { "Files or photos", "A folder", "Text or link" }, (d, which) -> {
-          if (which == 0) {
-            pickFor = peerId;
-            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-            startActivityForResult(i, PICK);
-          } else if (which == 1) {
-            pickFor = peerId;
-            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_FOLDER);
-          } else {
-            askText(peerId);
-          }
-        }).show();
+    String sub = p.model != null && !p.model.trim().isEmpty() ? p.model.trim() : null;
+    sendMenu(Ui.deviceIcon(this, p), "Send to", Ui.wrapFriendly(p.name), sub, peerId, which -> {
+      pickFor = peerId;
+      if (which == 0) startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), PICK);
+      else if (which == 1) startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_FOLDER);
+      else askText(peerId);
+    });
   }
 
   /** "Send to several devices": pick what to send, then tick the devices. */
   private void chooseWhatMany() {
-    Ui.dialog(this).setTitle("Send to several devices")
-        .setItems(new String[] { "Files or photos", "A folder", "Text or link" }, (d, which) -> {
-          pickFor = null; // null = ask which devices afterwards
-          if (which == 0) startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), PICK);
-          else if (which == 1) startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_FOLDER);
-          else askTextMany();
-        }).show();
+    sendMenu(0, "Send to", "Several devices", null, null, which -> {
+      pickFor = null; // null = ask which devices afterwards
+      if (which == 0) startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), PICK);
+      else if (which == 1) startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_FOLDER);
+      else askTextMany();
+    });
+  }
+
+  /**
+   * The "what do you want to send?" menu: the device's picture and name at the top (with a star to pin it),
+   * then three rows in the same style as Settings. picture 0 = several devices.
+   */
+  private void sendMenu(int picture, String kicker, String name, String sub, String pinId, java.util.function.IntConsumer pick) {
+    LinearLayout box = Ui.col(this);
+    box.setPadding(Ui.dp(this, 20), Ui.dp(this, 20), Ui.dp(this, 20), Ui.dp(this, 12));
+
+    // Header: picture, "Send to" + name (+ model), pin star.
+    LinearLayout head = Ui.row(this);
+    head.setGravity(Gravity.CENTER_VERTICAL);
+    android.widget.FrameLayout circle = new android.widget.FrameLayout(this);
+    android.graphics.drawable.GradientDrawable cg = new android.graphics.drawable.GradientDrawable();
+    cg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+    cg.setColor(Ui.CARD);
+    cg.setStroke(Ui.dp(this, 1), Ui.LINE);
+    circle.setBackground(cg);
+    android.widget.ImageView pic = new android.widget.ImageView(this);
+    if (picture != 0) {
+      pic.setImageResource(picture);
+      circle.addView(pic, new android.widget.FrameLayout.LayoutParams(Ui.dp(this, 46), Ui.dp(this, 46), Gravity.CENTER));
+    } else {
+      pic.setImageResource(getResources().getIdentifier("ic_k_many", "drawable", getPackageName()));
+      pic.setImageTintList(android.content.res.ColorStateList.valueOf(Ui.ACCENT2));
+      circle.addView(pic, new android.widget.FrameLayout.LayoutParams(Ui.dp(this, 26), Ui.dp(this, 26), Gravity.CENTER));
+    }
+    pic.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+    head.addView(circle, Ui.margins(this, Ui.dp(this, 56), Ui.dp(this, 56), 0, 0, 14, 0));
+    LinearLayout names = Ui.col(this);
+    names.addView(Ui.text(this, kicker, 12, Ui.DIM, false));
+    TextView nm = Ui.text(this, name, 18, Ui.TEXT, true);
+    nm.setMaxLines(2);
+    nm.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    names.addView(nm);
+    if (sub != null) names.addView(Ui.text(this, sub, 12, Ui.DIM, false));
+    head.addView(names, new LinearLayout.LayoutParams(0, -2, 1));
+    android.widget.ImageView star = null;
+    if (pinId != null) {
+      star = new android.widget.ImageView(this);
+      int pad = Ui.dp(this, 10);
+      star.setPadding(pad, pad, pad, pad);
+      star.setBackground(Ui.round(0x0FFFFFFF, Ui.dp(this, 22)));
+      pressable(star);
+      head.addView(star, Ui.margins(this, Ui.dp(this, 44), Ui.dp(this, 44), 10, 0, 0, 0));
+    }
+    box.addView(head);
+
+    // The three choices.
+    LinearLayout g = group();
+    AlertDialog[] self = new AlertDialog[1];
+    String[][] rows = {
+        { "k_photo", "Files or photos" },
+        { "k_folder", "A folder" },
+        { "k_text", "Text or link" } };
+    for (int k = 0; k < rows.length; k++) {
+      final int which = k;
+      navRow(g, rows[k][0], rows[k][1], null, false, v -> { self[0].dismiss(); pick.accept(which); });
+    }
+    box.addView(g, Ui.margins(this, -1, -2, 0, 18, 0, 0));
+
+    self[0] = Ui.dialog(this).setView(box).create();
+    if (star != null) {
+      final android.widget.ImageView st = star;
+      Runnable paint = () -> {
+        boolean fav = beam.isFav(pinId);
+        st.setImageResource(getResources().getIdentifier(fav ? "ic_star_on" : "ic_star", "drawable", getPackageName()));
+        st.setImageTintList(android.content.res.ColorStateList.valueOf(fav ? 0xFFFFD166 : Ui.DIM));
+        st.setContentDescription(fav ? "Unpin from the top" : "Pin to the top");
+      };
+      paint.run();
+      st.setOnClickListener(v -> {
+        boolean was = beam.isFav(pinId);
+        beam.toggleFav(pinId);
+        paint.run();
+        st.animate().scaleX(1.25f).scaleY(1.25f).setDuration(110).withEndAction(() -> st.animate().scaleX(1f).scaleY(1f).setDuration(160).start()).start();
+        Toast.makeText(this, was ? "Unpinned" : "Pinned to the top", Toast.LENGTH_SHORT).show();
+      });
+    }
+    self[0].show();
   }
 
   private void askTextMany() {
@@ -971,12 +1111,12 @@ public class MainActivity extends Activity implements Beam.Listener {
     Switch ra = switchRow(relayGroup, "Ask before using the relay", "When a device can't be reached directly, check with you before sending through Beam's relay server", beam.prefs.relayAsk);
     ra.setOnCheckedChangeListener((v, on) -> { beam.prefs.relayAsk = on; beam.prefs.save(); });
     LinearLayout ru = Ui.col(this);
-    int rp = Ui.dp(this, 14);
-    ru.setPadding(rp, Ui.dp(this, 10), rp, Ui.dp(this, 10));
+    // Side padding comes from addRow, like every other row.
+
     ru.addView(Ui.text(this, "Relay use this month", 15, Ui.TEXT, false));
     relayUseView = Ui.text(this, relayUseText(), 12.5f, Ui.DIM, false);
     ru.addView(relayUseView);
-    relayGroup.addView(ru);
+    addRow(relayGroup, ru);
     l.addView(relayGroup);
     beam.askRelayUse();
     self[0] = showPage("Receiving", l, this::showSettings);
@@ -1332,7 +1472,9 @@ public class MainActivity extends Activity implements Beam.Listener {
   private LinearLayout group() {
     LinearLayout g = Ui.col(this);
     g.setBackground(Ui.round(0x0AFFFFFF, Ui.dp(this, 14)));
-    g.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 14), 0);
+    // Rows reach the box's edges (their own padding keeps the text in), so a tapped row lights up
+    // edge to edge; clipping to the rounded box keeps the first and last row's highlight inside its corners.
+    g.setClipToOutline(true);
     return g;
   }
 
@@ -1341,9 +1483,10 @@ public class MainActivity extends Activity implements Beam.Listener {
     if (g.getChildCount() > 0) {
       View line = new View(this);
       line.setBackgroundColor(Ui.LINE);
-      g.addView(line, Ui.lp(-1, 1));
+      g.addView(line, Ui.margins(this, -1, 1, 14, 0, 14, 0));
     }
-    row.setPadding(row.getPaddingLeft(), Ui.dp(this, 10), row.getPaddingRight(), Ui.dp(this, 10));
+    int side = Ui.dp(this, 14);
+    row.setPadding(row.getPaddingLeft() + side, Ui.dp(this, 10), row.getPaddingRight() + side, Ui.dp(this, 10));
     g.addView(row, Ui.lp(-1, -2));
   }
 
@@ -1361,6 +1504,7 @@ public class MainActivity extends Activity implements Beam.Listener {
     Ui.styleSwitch(s);
     s.setChecked(on);
     r.addView(s);
+    pressable(r);
     r.setOnClickListener(v -> s.toggle());
     addRow(g, r);
     return s;
@@ -1376,12 +1520,17 @@ public class MainActivity extends Activity implements Beam.Listener {
     if (sub != null) t.addView(Ui.text(this, sub, 12, Ui.DIM, false));
     r.addView(t, new LinearLayout.LayoutParams(0, -2, 1));
     if (!danger) r.addView(Ui.chevron(this));
+    pressable(r);
+    r.setOnClickListener(click);
+    addRow(g, r);
+  }
+
+  /** The standard pressed highlight, across the whole row. */
+  private void pressable(View r) {
     android.util.TypedValue tv = new android.util.TypedValue();
     getTheme().resolveAttribute(android.R.attr.selectableItemBackground, tv, true);
     r.setForeground(getDrawable(tv.resourceId));
     r.setClickable(true);
-    r.setOnClickListener(click);
-    addRow(g, r);
   }
 
   /** The old signature, for rows without an icon. */
