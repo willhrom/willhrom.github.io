@@ -6,8 +6,24 @@ import UserNotifications
 import ServiceManagement
 import UniformTypeIdentifiers
 import CryptoKit
+import IOKit
+import IOKit.ps
+
+// Hand-made layers draw at 1x unless told otherwise, which looks soft on Retina screens and
+// blurs further while a ring grows. Draw them at the sharpest screen's density, with headroom
+// for how far the layer is scaled up when it animates.
+func sharpen(_ layer: CALayer, grows: CGFloat = 1) {
+  let density = NSScreen.screens.map { $0.backingScaleFactor }.max() ?? 2
+  layer.contentsScale = density * max(1, grows)
+}
 
 let serverURL = URL(string: "__BEAM_URL__")!
+let usingLocalPages = LocalPages.available
+
+/// Beam's own page: the copy built into the app, or (for an app built without one) the server's.
+func isBeamPage(_ o: WKSecurityOrigin) -> Bool {
+  usingLocalPages ? o.protocol == LocalPages.scheme : o.host == serverURL.host
+}
 let repo = "__REPO__"
 
 /// Keeps Beam up to date: checks the latest release every few hours, downloads it in the
@@ -27,55 +43,89 @@ final class Updater {
     Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in self.tryApply() }
   }
 
-  func say(_ text: String) { app?.notify(tag: "update", title: "Beam", body: text, request: false) }
+  // A check the user asked for gets an on-screen answer (notifications may be turned off for Beam);
+  // background checks stay quiet unless an update is actually being installed.
+  var loudPending = false
+  func say(_ text: String, loud: Bool) {
+    guard loud else { return }
+    DispatchQueue.main.async {
+      NSApp.activate(ignoringOtherApps: true)
+      let a = NSAlert()
+      a.messageText = "Beam"
+      a.informativeText = text
+      a.runModal()
+    }
+  }
+
+  // Always ask GitHub fresh: a cached answer would hide a new release.
+  let session: URLSession = {
+    let c = URLSessionConfiguration.ephemeral
+    c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+    c.timeoutIntervalForRequest = 30
+    c.timeoutIntervalForResource = 15 * 60
+    return URLSession(configuration: c)
+  }()
 
   func check(loud: Bool) {
-    guard !checking, !repo.hasPrefix("__"),
-          let url = URL(string: "https://github.com/\(repo)/releases/download/mac/mac.json") else { return }
+    if checking { if loud { loudPending = true; say("Already checking for updates.", loud: true) }; return }
+    guard !repo.hasPrefix("__"),
+          let url = URL(string: "https://github.com/\(repo)/releases/download/mac/mac.json") else {
+      say("This copy of Beam wasn't built with an update address.", loud: loud); return
+    }
     checking = true
-    URLSession.shared.dataTask(with: url) { data, _, _ in
+    session.dataTask(with: url) { data, response, error in
       DispatchQueue.main.async {
-        defer { self.checking = false }
-        guard let data = data, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard error == nil, status == 200, let data = data,
+              let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let version = j["version"] as? Int, let zip = (j["url"] as? String).flatMap(URL.init(string:)),
               let sha = (j["sha256"] as? String)?.lowercased() else {
-          if loud { self.say("Couldn't check for updates right now.") }
+          self.checking = false
+          let why = error != nil ? "Couldn't reach GitHub." : status != 200 ? "GitHub answered \(status)." : "The update information was unreadable."
+          self.say("Couldn't check for updates right now. \(why)", loud: loud)
           return
         }
         if version <= Updater.current || version <= self.readyVersion {
-          if loud { self.say(version <= Updater.current ? "Beam is up to date." : "An update is ready and will install shortly.") }
+          self.checking = false
+          self.say(version <= Updater.current ? "Beam is up to date (version 1.0.\(Updater.current))." : "An update is ready and will install shortly.", loud: loud)
           return
         }
-        self.download(zip, sha: sha, version: version, loud: loud)
+        self.download(zip, sha: sha, version: version, loud: loud)   // keeps `checking` on until it finishes
       }
     }.resume()
   }
 
   func download(_ zip: URL, sha: String, version: Int, loud: Bool) {
-    checking = true
-    URLSession.shared.downloadTask(with: zip) { file, _, _ in
-      defer { DispatchQueue.main.async { self.checking = false } }
-      guard let file = file, let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { return }
+    if loud { say("Downloading version 1.0.\(version)…", loud: true) }
+    session.downloadTask(with: zip) { file, response, _ in
+      let fail: (String) -> Void = { why in
+        DispatchQueue.main.async { self.checking = false; self.say("Couldn't download the update: \(why) It'll try again later.", loud: loud) }
+      }
+      guard let file = file, (response as? HTTPURLResponse)?.statusCode == 200,
+            let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { return fail("the download didn't finish.") }
       let got = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-      guard got == sha else { DispatchQueue.main.async { if loud { self.say("The update download was damaged. It'll try again later.") } }; return }
+      guard got == sha else { return fail("the file was damaged.") }
       // Unpack next to the installed app (same disk), so the swap is a simple rename.
       let fm = FileManager.default
       let installed = Bundle.main.bundleURL
-      guard let work = try? fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: installed, create: true) else { return }
+      guard let work = try? fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: installed, create: true) else {
+        return fail("there's no room to unpack it next to Beam.")
+      }
       let zipCopy = work.appendingPathComponent("Beam-mac.zip")
       try? fm.removeItem(at: zipCopy)
-      guard (try? fm.copyItem(at: file, to: zipCopy)) != nil else { return }
+      guard (try? fm.copyItem(at: file, to: zipCopy)) != nil else { return fail("it couldn't be saved.") }
       let p = Process()
       p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
       p.arguments = ["-x", "-k", zipCopy.path, work.path]
-      guard (try? p.run()) != nil else { return }
+      guard (try? p.run()) != nil else { return fail("it couldn't be unpacked.") }
       p.waitUntilExit()
       let newApp = work.appendingPathComponent("Beam.app")
-      guard p.terminationStatus == 0, fm.fileExists(atPath: newApp.path) else { return }
+      guard p.terminationStatus == 0, fm.fileExists(atPath: newApp.path) else { return fail("it couldn't be unpacked.") }
       DispatchQueue.main.async {
+        self.checking = false
         self.ready = newApp
         self.readyVersion = version
-        if loud { self.say("Updating to version 1.0.\(version)…") }
+        self.loudPending = self.loudPending || loud
         self.tryApply()
       }
     }.resume()
@@ -83,17 +133,25 @@ final class Updater {
 
   /// Swap in the new version once nothing is being sent or received, then relaunch.
   func tryApply() {
-    guard let newApp = ready, let app = app, !app.busy else { return }
+    guard let newApp = ready, let app = app else { return }
+    if app.busy {
+      if loudPending { loudPending = false; say("The update is downloaded and will install as soon as the current transfer finishes.", loud: true) }
+      return
+    }
     let installed = Bundle.main.bundleURL
+    let loud = loudPending
     guard FileManager.default.isWritableFile(atPath: installed.deletingLastPathComponent().path) else {
-      ready = nil
-      say("Move Beam to your Applications folder so it can update itself.")
+      ready = nil; readyVersion = 0; loudPending = false
+      // Always worth saying: without this the Mac would silently never update.
+      app.notify(tag: "update", title: "Beam", body: "Move Beam to your Applications folder so it can update itself.", request: false)
+      say("Beam can't update itself where it is now. Move Beam to your Applications folder, open it from there, and check again.", loud: loud)
       return
     }
     do {
       _ = try FileManager.default.replaceItemAt(installed, withItemAt: newApp)
     } catch {
-      ready = nil
+      ready = nil; readyVersion = 0; loudPending = false
+      say("Couldn't install the update: \(error.localizedDescription)", loud: loud)
       return
     }
     ready = nil
@@ -166,6 +224,7 @@ final class ProgressPopup {
     halo.lineWidth = 1.6
     halo.strokeColor = blue.cgColor
     halo.opacity = 0
+    sharpen(halo, grows: 1.45)
     haloView.layer?.addSublayer(halo)
 
     badge.frame = NSRect(x: 14, y: 30, width: 34, height: 34)   // centre (31, 47), the same as the halo's
@@ -173,6 +232,7 @@ final class ProgressPopup {
     disc.frame = badge.bounds
     disc.path = CGPath(ellipseIn: badge.bounds, transform: nil)
     disc.fillColor = blue.cgColor
+    sharpen(disc)
     badge.layer?.addSublayer(disc)
     icon.frame = badge.bounds.insetBy(dx: 7, dy: 7)
     icon.imageScaling = .scaleProportionallyDown
@@ -206,6 +266,7 @@ final class ProgressPopup {
     shine.endPoint = CGPoint(x: 1, y: 0.5)
     shine.frame = CGRect(x: -46, y: 0, width: 46, height: 4)
     fill.addSublayer(shine)
+    sharpen(fill); sharpen(shine)
     barView.layer?.addSublayer(fill)
 
     let parts: [NSView] = [haloView, badge, title, percent, detail, barView]
@@ -325,6 +386,9 @@ final class ProgressPopup {
     shownState = ""
     gen += 1
     let mine = gen
+    // Nothing to animate once it's gone.
+    shine.removeAnimation(forKey: "sweep")
+    halo.removeAnimation(forKey: "breathe")
     if calm { panel.orderOut(nil); return }
     let from = panel.frame
     NSAnimationContext.runAnimationGroup({ ctx in
@@ -457,10 +521,13 @@ final class RequestCards: NSObject {
 
   static func deviceSymbol(_ kind: String) -> String {
     switch kind {
-    case "android", "iphone": return "iphone"
-    case "ipad": return "ipad"
-    case "mac", "chromebook": return "laptopcomputer"
-    case "windows": return "desktopcomputer"
+    case "android", "iphone", "phone": return "iphone"
+    case "ipad", "tablet": return "ipad"
+    case "mac", "chromebook", "laptop": return "laptopcomputer"
+    case "windows", "desktop", "allinone": return "desktopcomputer"
+    case "mini": return "macmini"
+    case "studio": return "macstudio"
+    case "tower": return "macpro.gen3"
     default: return "globe"
     }
   }
@@ -522,6 +589,7 @@ final class RequestCards: NSObject {
     g.colors = [blue.withAlphaComponent(0.14).cgColor, NSColor.clear.cgColor]
     g.startPoint = CGPoint(x: 0, y: 1)
     g.endPoint = CGPoint(x: 0.7, y: 0.2)
+    sharpen(g)
     wash.layer?.addSublayer(g)
     v.addSubview(wash)
 
@@ -558,6 +626,7 @@ final class RequestCards: NSObject {
         group.beginTime = CACurrentMediaTime() + 0.5 + Double(i) * 1.2
         group.fillMode = .backwards
         wave.add(group, forKey: "wave")
+        sharpen(wave, grows: 1.6)
         who.layer?.addSublayer(wave)
       }
     }
@@ -569,9 +638,11 @@ final class RequestCards: NSObject {
     discLayer.endPoint = CGPoint(x: 1, y: 0)
     discLayer.borderWidth = 1
     discLayer.borderColor = NSColor(white: 1, alpha: 0.28).cgColor
+    sharpen(discLayer)
     who.layer?.addSublayer(discLayer)
     let devIcon = NSImageView(frame: NSRect(x: local.minX + 11, y: local.minY + 11, width: d - 22, height: d - 22))
     devIcon.image = NSImage(systemSymbolName: Self.deviceSymbol((info["device"] as? String) ?? ""), accessibilityDescription: nil)
+      ?? NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: nil) // older macOS without the newer symbols
     devIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 17, weight: .medium)
     devIcon.imageScaling = .scaleProportionallyDown
     devIcon.contentTintColor = .white
@@ -710,7 +781,6 @@ final class RequestCards: NSObject {
     }
   }
 
-  func closeAll() { for c in cards.map({ $0.tag }) { close(c) } }
 }
 
 /// Drop folders: watches chosen folders and hands newly saved files to the page, which sends them to
@@ -1108,12 +1178,62 @@ enum ResumeStore {
   static func forgetPartial(_ id: String) { var s = load(); if s.partials.removeValue(forKey: id) != nil { save(s) } }
 }
 
+/// Beam's screens, built into the app (Contents/Resources/web, copied from web/ when the app is built).
+/// The window shows them from beam-app://beam/ so it opens and works without the internet; only the
+/// connection to Beam's server (and the transfers themselves) go over the network.
+final class LocalPages: NSObject, WKURLSchemeHandler {
+  static let scheme = "beam-app"
+  static let page = URL(string: "beam-app://beam/index.html?app=mac")!
+  static var root: URL? { Bundle.main.resourceURL?.appendingPathComponent("web", isDirectory: true).standardizedFileURL }
+  static var available: Bool {
+    guard let r = root else { return false }
+    return FileManager.default.fileExists(atPath: r.appendingPathComponent("index.html").path)
+  }
+  static let types = ["html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8",
+                      "svg": "image/svg+xml", "png": "image/png", "woff2": "font/woff2", "json": "application/json", "txt": "text/plain; charset=utf-8"]
+
+  func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+    guard let url = task.request.url, let root = Self.root else { task.didFailWithError(URLError(.badURL)); return }
+    var path = url.path
+    while path.hasPrefix("/") { path.removeFirst() }
+    if path.isEmpty { path = "index.html" }
+    let file = root.appendingPathComponent(path).standardizedFileURL
+    // Only files inside the app's web folder.
+    guard !path.contains(".."), file.path.hasPrefix(root.path + "/"), let data = try? Data(contentsOf: file) else {
+      if let r = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/plain"]) {
+        task.didReceive(r); task.didReceive(Data("Not found".utf8)); task.didFinish()
+      } else { task.didFailWithError(URLError(.fileDoesNotExist)) }
+      return
+    }
+    let port = serverURL.port.map { ":\($0)" } ?? ""
+    let host = (serverURL.host ?? "") + port
+    let origin = "\(serverURL.scheme ?? "https")://\(host)"
+    let ws = (serverURL.scheme == "http" ? "ws://" : "wss://") + host
+    let headers = [
+      "Content-Type": Self.types[file.pathExtension.lowercased()] ?? "application/octet-stream",
+      "Content-Length": String(data.count),
+      "Cache-Control": "no-cache",
+      "X-Content-Type-Options": "nosniff",
+      // The same rules the server's copy has, plus permission to talk to the server.
+      "Content-Security-Policy": "default-src 'self'; connect-src 'self' \(origin) \(ws) blob:; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'",
+    ]
+    guard let r = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers) else {
+      task.didFailWithError(URLError(.cannotParseResponse)); return
+    }
+    task.didReceive(r)
+    task.didReceive(data)
+    task.didFinish()
+  }
+
+  func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
+}
+
 // Lets the page read a shared Finder file piece by piece (so big videos never load all at once).
 final class FileReader: NSObject, WKScriptMessageHandlerWithReply {
   weak var app: AppDelegate?
   init(_ app: AppDelegate) { self.app = app }
   func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
-    guard m.frameInfo.isMainFrame, m.frameInfo.securityOrigin.host == serverURL.host,
+    guard m.frameInfo.isMainFrame, isBeamPage(m.frameInfo.securityOrigin),
           let d = m.body as? [String: Any], let fid = d["fid"] as? String, let url = app?.shared[fid],
           let off = (d["off"] as? NSNumber)?.uint64Value, let len = (d["len"] as? NSNumber)?.intValue, len > 0, len <= 8 << 20
     else { replyHandler(nil, "bad request"); return }
@@ -1287,8 +1407,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     NSApp.mainMenu = main
   }
 
+  /// This Mac's model as Apple names it ("Mac Studio (2022)", "MacBook Pro (14-inch, 2021)"), the same name
+  /// Screen Sharing and System Information show. Apple silicon Macs keep it in the device tree; Intel Macs
+  /// only have an identifier like "iMac20,1", which is turned into "iMac".
+  static func machineModel() -> String {
+    let entry = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/product")
+    if entry != 0 {
+      defer { IOObjectRelease(entry) }
+      if let raw = IORegistryEntryCreateCFProperty(entry, "product-name" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue(),
+         let data = raw as? Data,
+         let name = String(data: data, encoding: .utf8)?.replacingOccurrences(of: "\0", with: "").trimmingCharacters(in: .whitespaces),
+         !name.isEmpty { return clean(name) }
+    }
+    var size = 0
+    sysctlbyname("hw.model", nil, &size, nil, 0)
+    guard size > 0 else { return "" }
+    var buf = [CChar](repeating: 0, count: size)
+    sysctlbyname("hw.model", &buf, &size, nil, 0)
+    let id = String(cString: buf)
+    let family = String(id.prefix { $0.isLetter })
+    let names = ["MacBookPro": "MacBook Pro", "MacBookAir": "MacBook Air", "MacBook": "MacBook", "iMac": "iMac", "iMacPro": "iMac Pro", "Macmini": "Mac mini", "MacPro": "Mac Pro"]
+    return names[family] ?? ""
+  }
+
+  /// Keeps only plain characters, so the name is safe to hand to the page.
+  private static func clean(_ s: String) -> String {
+    String(s.filter { $0.isLetter || $0.isNumber || " (),.-".contains($0) }.prefix(40))
+  }
+
+  /// What this Mac physically is: laptop (MacBook), allinone (iMac), mini, studio, tower (Mac Pro),
+  /// going by its model name, or by whether it has a built-in battery if the name doesn't say.
+  static func machineForm() -> String {
+    let m = machineModel().lowercased()
+    if m.contains("macbook") { return "laptop" }
+    if m.hasPrefix("imac") { return "allinone" }
+    if m.contains("mac mini") { return "mini" }
+    if m.contains("mac studio") { return "studio" }
+    if m.contains("mac pro") { return "tower" }
+    return hasBattery() ? "laptop" : "desktop"
+  }
+
+  /// True if this Mac has a built-in battery (a MacBook).
+  static func hasBattery() -> Bool {
+    guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+          let arr = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() else { return false }
+    for src in (arr as NSArray) {
+      guard let desc = IOPSGetPowerSourceDescription(blob, src as AnyObject)?.takeUnretainedValue() else { continue }
+      if ((desc as NSDictionary)["Type"] as? String) == "InternalBattery" { return true }
+    }
+    return false
+  }
+
   func buildWindow() {
     let config = WKWebViewConfiguration()
+    // Tell the page what this Mac is, before any of its code runs, so other devices show the right icon.
+    let serverBase = serverURL.absoluteString.hasSuffix("/") ? String(serverURL.absoluteString.dropLast()) : serverURL.absoluteString
+    config.userContentController.addUserScript(WKUserScript(source: "window.beamForm = \"\(Self.machineForm())\"; window.beamModel = \"\(Self.machineModel())\"; window.beamServer = \"\(serverBase)\";", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    if usingLocalPages { config.setURLSchemeHandler(LocalPages(), forURLScheme: LocalPages.scheme) }
     config.userContentController.add(self, name: "beam")
     config.userContentController.addScriptMessageHandler(FileReader(self), contentWorld: .page, name: "beamFile")
     config.websiteDataStore = .default()
@@ -1320,7 +1495,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     window.contentView = box
     window.center()
     window.setFrameAutosaveName("BeamMain")
-    web.load(URLRequest(url: URL(string: serverURL.absoluteString + "/?app=mac")!))
+    web.load(URLRequest(url: usingLocalPages ? LocalPages.page : URL(string: serverURL.absoluteString + "/?app=mac")!))
   }
 
   func buildStatusItem() {
@@ -1381,6 +1556,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
   func isOurs(_ url: URL?) -> Bool {
     guard let u = url else { return false }
+    if usingLocalPages { return u.scheme == LocalPages.scheme }
     return u.scheme == serverURL.scheme && u.host == serverURL.host
   }
 
@@ -1422,7 +1598,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
   // MARK: - Bridge from the page
 
   func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
-    guard m.frameInfo.isMainFrame, m.frameInfo.securityOrigin.host == serverURL.host,
+    guard m.frameInfo.isMainFrame, isBeamPage(m.frameInfo.securityOrigin),
           let d = m.body as? [String: Any], let op = d["op"] as? String else { return }
     let id = d["id"] as? String ?? ""
     switch op {

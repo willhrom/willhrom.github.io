@@ -15,7 +15,11 @@ if (nativeKind) document.body.classList.add("native-" + nativeKind);
 
 // ---------- small utils ----------
 const enc = new TextEncoder();
-const dec = new TextDecoder();
+// Beam's server. In a browser that's where this page came from; the Mac and Windows apps carry their
+// own copy of the page (so the window works with no internet) and tell it where the server is.
+const SERVER = (/^(https:\/\/[\w.-]+|http:\/\/(localhost|127\.0\.0\.1))(:\d+)?$/.test(window.beamServer || "") ? window.beamServer : location.origin).replace(/\/$/, "");
+// Messages from the server or another device: anything that isn't a JSON object is ignored, not thrown.
+const parseMsg = (s) => { try { const m = JSON.parse(s); return m && typeof m === "object" ? m : null; } catch { return null; } };
 const b64 = (buf) => {
   const u = new Uint8Array(buf);
   let s = "";
@@ -47,7 +51,6 @@ function leave(el, frames, ms = 200) {
     { duration: ms, easing: "cubic-bezier(.4, 0, 1, 1)", fill: "forwards" }).onfinish = () => el.remove();
 }
 const fmtSize = (n) => (n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(0) + " KB" : n < 1073741824 ? (n / 1048576).toFixed(1) + " MB" : (n / 1073741824).toFixed(2) + " GB");
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // A received file's name, made safe: no folders, no characters Windows can't use, no invisible
 // direction/zero-width characters (which can disguise "evil.exe" as "evil-exe.png"), and not a Windows
 // device name like CON or NUL.
@@ -102,6 +105,16 @@ function guessKind() {
   if (/CrOS/.test(ua)) return "chromebook";
   return "web";
 }
+// What this device physically is. The Mac and Windows apps know for sure (a built-in battery means a
+// laptop) and tell the page through window.beamForm; a browser can tell phones and tablets apart.
+function guessForm() {
+  if (native) return ["laptop", "desktop", "tablet", "allinone", "mini", "studio", "tower"].includes(window.beamForm) ? window.beamForm : null;
+  const ua = navigator.userAgent;
+  if (/iPhone|iPod/.test(ua)) return "phone";
+  if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return "tablet";
+  if (/Android/.test(ua)) return /Mobile/.test(ua) ? "phone" : "tablet";
+  return null; // a computer's browser can't tell a laptop from a desktop
+}
 function defaultName(kind) {
   return { iphone: "iPhone", ipad: "iPad", android: "Android", mac: "Mac", windows: "Windows PC", chromebook: "Chromebook" }[kind] || "Browser";
 }
@@ -143,7 +156,7 @@ const Id = {
       const kp = await crypto.subtle.generateKey(EC, true, ["sign", "verify"]);
       const jwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
       const fresh = { priv: await crypto.subtle.importKey("jwk", jwk, EC, false, ["sign"]), pub: b64(await crypto.subtle.exportKey("spki", kp.publicKey)), jwk };
-      const old = await idbGet("identity");
+      const old = await idbGet("identity").catch(() => null);   // the apps' own copy of the page may have no browser database
       // Already set up here with the old kind of key: keep using it until the account has moved to the new one.
       if (old && old.priv) { this.pending = fresh; return this.use(old); }
       native.postMessage({ op: "saveIdentity", jwk: JSON.stringify(jwk) });
@@ -191,6 +204,9 @@ const shortId = (id) => (id.slice(0, 4) + "-" + id.slice(4, 8)).toUpperCase();
 
 // ---------- state ----------
 const kind = guessKind();
+const form = guessForm();
+const myModel = native && typeof window.beamModel === "string" ? window.beamModel.slice(0, 40) : "";
+const myLook = lookFor(kind, form, native && typeof window.beamMaker === "string" ? window.beamMaker : "", myModel);
 // Opened from a guest QR code / link: no account, just send to the device that made it.
 const GUEST = new URLSearchParams(location.search).get("g") || null;
 if (GUEST) document.documentElement.classList.add("guest-mode");
@@ -240,16 +256,24 @@ function duplicates() {
 
 // ---------- server connection ----------
 let ws, wsTimer, backoff = 1000;
-function connect() {
+// One connection at a time. Opening a second one from the same device made the server swap them, each
+// close made the page reconnect, and the two kicked each other off forever ("Looking for devices" on loop).
+function connect(force) {
   clearTimeout(wsTimer);
-  const url = location.origin.replace(/^http/, "ws") + "/ws";
-  ws = new WebSocket(url);
-  ws.onmessage = (e) => e.data !== "pong" && onServer(JSON.parse(e.data)).catch((err) => console.error(err));
-  ws.onclose = () => {
+  if (!force && ws && (ws.readyState === 0 || ws.readyState === 1)) return; // already connected or connecting
+  if (ws) { const old = ws; old.onclose = old.onmessage = null; try { old.close(); } catch {} }
+  S.replaced = false;
+  const url = SERVER.replace(/^http/, "ws") + "/ws";
+  const sock = (ws = new WebSocket(url));
+  sock.onmessage = (e) => { if (sock !== ws || e.data === "pong") return; const m = parseMsg(e.data); if (m) onServer(m).catch((err) => console.error(err)); };
+  sock.onclose = (e) => {
+    if (sock !== ws) return; // an old connection closing: nothing to do with the current one
     S.online = false;
     S.peers = [];
     render();
     if (S.guestGone) return; // the guest link expired or was turned off: don't keep knocking
+    // 4000: this same device connected again somewhere else (Beam open twice). Don't fight over it.
+    if (e && e.code === 4000) { S.replaced = true; render(); return; }
     wsTimer = setTimeout(connect, backoff);
     backoff = Math.min(backoff * 2, 30000);
   };
@@ -262,8 +286,8 @@ setInterval(() => { if (S.online && Date.now() - (S.iceAt || 0) > 4 * 3600 * 100
 const markAway = () => document.documentElement.classList.toggle("away", document.hidden);
 document.addEventListener("visibilitychange", markAway);
 markAway();
-document.addEventListener("visibilitychange", () => { if (!document.hidden && (!ws || ws.readyState > 1)) { backoff = 1000; connect(); } });
-window.addEventListener("online", () => { backoff = 1000; connect(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden && !S.replaced && (!ws || ws.readyState > 1)) { backoff = 1000; connect(); } });
+window.addEventListener("online", () => { if (S.replaced) return; backoff = 1000; connect(); });
 
 async function onServer(m) {
   switch (m.t) {
@@ -280,7 +304,7 @@ async function onServer(m) {
         S.serverVersion = m.v;
       }
       if (GUEST) { wsSend({ t: "hello", pub: Id.pub, sig: await Id.sign("beam-hello:" + m.nonce), name: store.get("guestName", "") || "Guest", kind, guest: GUEST }); break; }
-      wsSend({ t: "hello", pub: Id.pub, sig: await Id.sign("beam-hello:" + m.nonce), name: S.name, kind, nearby: false, watch: Object.keys(S.paired), caps: ["offline", "inbox"] });
+      wsSend({ t: "hello", pub: Id.pub, sig: await Id.sign("beam-hello:" + m.nonce), name: S.name, kind, form, look: myLook, model: myModel || undefined, nearby: false, watch: Object.keys(S.paired), caps: ["offline", "inbox"] });
       break;
     case "welcome":
       if (m.id !== Id.id) console.warn("server id mismatch");
@@ -398,11 +422,13 @@ async function onServer(m) {
       if (S.tfaOpen) showTfa({ codes: m.recovery, renewed: m.renewed });
       break;
     case "2fa-off":
+      clearTimeout(S.tfaTimer);
       if (S.user) { S.user.tfa = false; S.user.rc = 0; }
       if (S.tfaOpen) showTfa();
       toast("Two-step sign-in is off");
       break;
     case "2fa-error":
+      clearTimeout(S.tfaTimer);
       if (S.tfaOpen && $("#tfaErr")) { $("#tfaErr").textContent = m.reason; $("#tfaErr").hidden = false; const b = $("#tfaGo"); if (b) b.disabled = false; }
       else toast(m.reason);
       break;
@@ -430,6 +456,7 @@ async function onServer(m) {
       toast(m.reason || "Signed out");
       break;
     case "account-error":
+      if (S.tfaOpen && $("#tfaErr")) { clearTimeout(S.tfaTimer); $("#tfaErr").textContent = m.reason; $("#tfaErr").hidden = false; const b = $("#tfaGo"); if (b) b.disabled = false; break; }
       toast(m.reason);
       break;
     case "account-alert": {
@@ -569,7 +596,8 @@ async function connectOut(t, mode) {
   dc.bufferedAmountLowThreshold = 2 * 1024 * 1024;
   dc.onmessage = (e) => {
     if (!live() || typeof e.data !== "string") return;
-    const m = JSON.parse(e.data);
+    const m = parseMsg(e.data);
+    if (!m) return;
     if (m.t === "from") {
       if (t.pumping === gen) return; // one sender loop per connection
       t.pumping = gen;
@@ -852,7 +880,7 @@ async function downloadInbox(t) {
   const it = t.items[0];
   let w = null;
   try {
-    const r = await fetch(`/api/inbox/${encodeURIComponent(t.inbox.id)}?t=${encodeURIComponent(t.inbox.dl)}`, { cache: "no-store" });
+    const r = await fetch(`${SERVER}/api/inbox/${encodeURIComponent(t.inbox.id)}?t=${encodeURIComponent(t.inbox.dl)}`, { cache: "no-store" });
     if (!r.ok || !r.body) throw new Error("gone");
     w = makeWriter(t, it, 0);
     const reader = r.body.getReader();
@@ -1045,7 +1073,8 @@ function setupReceive(t, dc, gen) {
   dc.onmessage = (e) => {
     if (!live()) return;
     if (typeof e.data === "string") {
-      const m = JSON.parse(e.data);
+      const m = parseMsg(e.data);
+      if (!m) return;
       if (m.t === "ready") { if (!started) sendFrom(); return; }
       if (m.t === "file") {
         started = true;
@@ -1097,7 +1126,7 @@ function shortcutSheet() {
 async function renderShortcutKey(m) {
   if (!S.scOpen || !$("#scBody")) return;
   if (!m.key) { $("#scBody").innerHTML = '<p>The Shortcut is turned off. Any iPhone set up before can\'t send any more.</p><div class="actions"><button class="btn primary" id="scDone">Done</button></div>'; $("#scDone").onclick = closeSheet; return; }
-  const url = location.origin + "/?sc=" + m.key;
+  const url = SERVER + "/?sc=" + m.key;
   if (!window.qrcode) await new Promise((res, rej) => { const sc = document.createElement("script"); sc.src = "/qrcode.js"; sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); }).catch(() => {});
   let svg = "";
   if (window.qrcode) { const q = qrcode(0, "M"); q.addData(url); q.make(); svg = q.createSvgTag({ cellSize: 6, margin: 3, scalable: true }); }
@@ -1109,7 +1138,7 @@ async function renderShortcutKey(m) {
 }
 // On the iPhone: the steps to build the Shortcut, with each value ready to copy.
 function shortcutSetup(key) {
-  const base = location.origin;
+  const base = SERVER;
   const devices = `${base}/api/sc/devices?key=${key}`;
   const sendUrl = `${base}/api/sc/send?key=${key}`;
   const copy = (id, label, value) => `<div class="sc-copy"><span>${label}</span><div><input type="text" readonly value="${esc(value)}" id="${id}"><button class="btn ghost small" data-copy-from="${id}">Copy</button></div></div>`;
@@ -1168,7 +1197,7 @@ async function renderGuestLink(m) {
     $("#gmake").onclick = () => wsSend({ t: "guest-link" });
     return;
   }
-  const url = location.origin + "/?g=" + m.token;
+  const url = SERVER + "/?g=" + m.token;
   if (!window.qrcode) await new Promise((res, rej) => { const sc = document.createElement("script"); sc.src = "/qrcode.js"; sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); }).catch(() => {});
   let svg = "";
   if (window.qrcode) { const q = qrcode(0, "M"); q.addData(url); q.make(); svg = q.createSvgTag({ cellSize: 6, margin: 3, scalable: true }); }
@@ -1249,7 +1278,7 @@ function syncPickDevice() {
   const devs = byFavorite(S.peers).filter((p) => p.mine && (p.kind === "mac" || p.kind === "windows"));
   settingsPage("Sync with…", `
     <p>Pick your other computer. Then choose the folder on this one to keep in sync.</p>
-    ${devs.length ? `<div class="group">${devs.map((p) => `<button class="nav dev-pick" data-sto="${p.id}"><i class="ico dev">${iconFor(p.kind)}</i><span>${esc(p.name)}<small>My device</small></span>${CHEV}</button>`).join("")}</div>`
+    ${devs.length ? `<div class="group">${devs.map((p) => `<button class="nav dev-pick" data-sto="${p.id}"><i class="ico dev">${devIcon(p)}</i><span>${esc(p.name)}<small>My device</small></span>${CHEV}</button>`).join("")}</div>`
       : `<div class="drop-empty"><b>No other computer online</b><small>Open the Beam app on your other Mac or PC (signed in as you), then try again.</small></div>`}`,
   () => {
     $("#pgBack").onclick = () => { sheetOnClose = null; syncSheet(); };
@@ -1370,7 +1399,7 @@ function dropPickDevice() {
   const devs = byFavorite(S.peers).concat(S.offline || []);
   settingsPage("Send new files to…", `
     <p>Pick the device. Next, choose the folder on this ${nativeKind === "windows" ? "PC" : "Mac"} to watch.</p>
-    ${devs.length ? `<div class="group">${devs.map((p) => `<button class="nav dev-pick" data-dto="${p.id}"><i class="ico dev">${iconFor(p.kind)}</i><span>${esc(p.name)}<small>${p.offline ? "Offline now. Files wait until it's back" : p.mine ? "My device" : "Paired"}</small></span>${CHEV}</button>`).join("")}</div>`
+    ${devs.length ? `<div class="group">${devs.map((p) => `<button class="nav dev-pick" data-dto="${p.id}"><i class="ico dev">${devIcon(p)}</i><span>${esc(p.name)}<small>${p.offline ? "Offline now. Files wait until it's back" : p.mine ? "My device" : "Paired"}</small></span>${CHEV}</button>`).join("")}</div>`
       : `<div class="drop-empty"><b>No devices yet</b><small>Open Beam on the device you want files sent to, then try again.</small></div>`}`,
   () => {
     $("#pgBack").onclick = () => { sheetOnClose = null; dropFoldersSheet(); };
@@ -1466,7 +1495,21 @@ function pruneFinished() {
     S.tx.delete(x.tid);
     document.querySelector(`[data-tid="${x.tid}"]`)?.remove();
   }
+  // In a browser, received files that weren't saved to a folder live in memory until you press Save.
+  // Keep at most ~300 MB of them: past that, the oldest let go (their row says to send them again).
+  let held = 0;
+  const done = [...S.tx.values()].filter((x) => x.state === "done" && x.dir === "in" && x.sink === "memory").reverse(); // newest first
+  for (const x of done) {
+    let dropped = false;
+    for (const r of x.received || []) {
+      if (!r.url) continue;
+      held += r.size || 0;
+      if (held > MEM_KEEP) { try { URL.revokeObjectURL(r.url); } catch {} r.url = null; r.gone = true; dropped = true; }
+    }
+    if (dropped) renderTx(x);
+  }
 }
+const MEM_KEEP = 300 * 1024 * 1024;
 
 function finish(t) {
   if (t.state === "done" || t.state === "failed") return;
@@ -1880,7 +1923,7 @@ if (nativeKind === "windows") {
 function nativeStatus() {
   if (!native) return;
   const busy = [...S.tx.values()].some((t) => !["done", "failed", "asking"].includes(t.state));
-  const peers = S.peers.map((p) => ({ id: p.id, name: p.name, kind: p.kind, mine: !!p.mine || (!!S.paired[p.id] && S.paired[p.id].pub === p.pub) }));
+  const peers = S.peers.map((p) => ({ id: p.id, name: p.name, kind: p.form || p.kind, mine: !!p.mine || (!!S.paired[p.id] && S.paired[p.id].pub === p.pub) }));
   const key = JSON.stringify([S.online, !!S.user, busy, peers]);
   if (key === nativeStatus.last) return;
   nativeStatus.last = key;
@@ -1947,11 +1990,17 @@ function byFavorite(peers) {
 
 // ---------- UI ----------
 const ICONS = {
-  phone: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M16 1H8a3 3 0 0 0-3 3v16a3 3 0 0 0 3 3h8a3 3 0 0 0 3-3V4a3 3 0 0 0-3-3zm1 19a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h1.5l.5 1h4l.5-1H16a1 1 0 0 1 1 1z"/></svg>',
-  laptop: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v10h1.5a.5.5 0 0 1 .5.5v1A2.5 2.5 0 0 1 19.5 19h-15A2.5 2.5 0 0 1 2 16.5v-1a.5.5 0 0 1 .5-.5H4zm2 0v10h12V5z"/></svg>',
-  desktop: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M3 4a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-5v2h2a1 1 0 1 1 0 2H8a1 1 0 1 1 0-2h2v-2H5a2 2 0 0 1-2-2zm2 0v11h14V4z"/></svg>',
-  tablet: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M18 1H6a3 3 0 0 0-3 3v16a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3V4a3 3 0 0 0-3-3zm1 19a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1zm-7-1.5a1 1 0 1 0 0-2 1 1 0 0 0 0 2z"/></svg>',
-  globe: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm6.93 6h-2.95a15.7 15.7 0 0 0-1.38-3.56A8.03 8.03 0 0 1 18.93 8zM12 4.04c.83 1.2 1.48 2.53 1.91 3.96h-3.82c.43-1.43 1.08-2.76 1.91-3.96zM4.26 14a8.2 8.2 0 0 1 0-4h3.38a16.5 16.5 0 0 0 0 4zm.81 2h2.95c.32 1.25.78 2.45 1.38 3.56A8 8 0 0 1 5.07 16zM8.02 8H5.07a8 8 0 0 1 4.33-3.56A15.7 15.7 0 0 0 8.02 8zM12 19.96A14.1 14.1 0 0 1 10.09 16h3.82A14.1 14.1 0 0 1 12 19.96zM14.34 14H9.66a14.7 14.7 0 0 1 0-4h4.68a14.7 14.7 0 0 1 0 4zm.25 5.56c.6-1.11 1.06-2.31 1.38-3.56h2.95a8.03 8.03 0 0 1-4.33 3.56zM16.36 14a16.5 16.5 0 0 0 0-4h3.38a8.2 8.2 0 0 1 0 4z"/></svg>',
+  many: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 7.5V5.5a2 2 0 0 1 2-2h6l4 4v9a2 2 0 0 1-2 2h-2M4 10.5a2 2 0 0 1 2-2h5l4 4v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></svg>',
+  starLine: '<svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="m12 3.6 2.6 5.3 5.8.85-4.2 4.1 1 5.8L12 16.9l-5.2 2.75 1-5.8-4.2-4.1 5.8-.85z"/></svg>',
+  phone: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 4a1.5 1.5 0 0 1 1.5 -1.5h6a1.5 1.5 0 0 1 1.5 1.5v16a1.5 1.5 0 0 1 -1.5 1.5h-6a1.5 1.5 0 0 1 -1.5 -1.5z"/><path d="M11 18.5h2"/></svg>',
+  laptop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6.5a1.5 1.5 0 0 1 1.5 -1.5h11a1.5 1.5 0 0 1 1.5 1.5v8h-14z"/><path d="M2.5 17.5h19l-1 1.5h-17z"/></svg>',
+  desktop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 5.5a1.5 1.5 0 0 1 1.5 -1.5h14a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1 -1.5 1.5h-14a1.5 1.5 0 0 1 -1.5 -1.5z"/><path d="M12 16v3.5M8.5 20h7"/></svg>',
+  tablet: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 4.5a2 2 0 0 1 2 -2h13a2 2 0 0 1 2 2v15a2 2 0 0 1 -2 2h-13a2 2 0 0 1 -2 -2z"/><path d="M10.5 18.5h3"/></svg>',
+  allinone: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5a1.5 1.5 0 0 1 1.5 -1.5h15a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1 -1.5 1.5h-15a1.5 1.5 0 0 1 -1.5 -1.5z"/><path d="M3 12.5h18"/><path d="M10.5 16l-.8 4h4.6l-.8 -4M8.5 20.5h7"/></svg>',
+  mini: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12.5a1.5 1.5 0 0 1 1.5 -1.5h15a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1 -1.5 1.5h-15a1.5 1.5 0 0 1 -1.5 -1.5z"/><path d="M3.6 11.3l2.2 -2.8h12.4l2.2 2.8"/><path d="M17 14h.6"/></svg>',
+  studio: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5a1.5 1.5 0 0 1 1.5 -1.5h13a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1 -1.5 1.5h-13a1.5 1.5 0 0 1 -1.5 -1.5z"/><path d="M4.6 9.3l2.2 -3.3h10.4l2.2 3.3"/><path d="M7.2 16.5h.4M9.2 16.5h.4M13.8 16.5h3"/></svg>',
+  tower: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4a1.5 1.5 0 0 1 1.5 -1.5h7a1.5 1.5 0 0 1 1.5 1.5v16a1.5 1.5 0 0 1 -1.5 1.5h-7a1.5 1.5 0 0 1 -1.5 -1.5z"/><path d="M10 6.5h4M10 9h4"/><path d="M12 17.2h.01"/></svg>',
+  globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0 -18z"/><path d="M3 12h18M12 3c2.5 2.6 3.6 5.6 3.6 9s-1.1 6.4 -3.6 9c-2.5 -2.6 -3.6 -5.6 -3.6 -9s1.1 -6.4 3.6 -9z"/></svg>',
   gear: '<svg viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h8m6 0h2M4 17h2m6 0h8"/><circle cx="15" cy="7" r="2.5"/><circle cx="9" cy="17" r="2.5"/></g></svg>',
   down: '<svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M12 5v14m-6-6 6 6 6-6"/></svg>',
   up: '<svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M12 19V5m-6 6 6-6 6 6"/></svg>',
@@ -1963,7 +2012,64 @@ const ICONS = {
   text: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M5 4v3h5.5v12h3V7H19V4z"/></svg>',
   folder: '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8z"/></svg>',
 };
-const iconFor = (k) => ({ android: ICONS.phone, iphone: ICONS.phone, mac: ICONS.laptop, windows: ICONS.desktop, chromebook: ICONS.laptop, ipad: ICONS.tablet })[k] || ICONS.globe;
+// ----- device pictures -----
+// Every device gets a picture from /icons: the exact look when we know it (a Mac Studio, a ThinkPad,
+// a Pixel), otherwise one for its kind of device. Devices work out their own look and tell the server.
+const LOOKS = ["macbook", "macbookpro", "macbookair", "imac", "macmini", "macstudio", "macpro", "iphone", "ipad",
+  "pixel", "galaxy", "galaxyfold", "galaxyflip", "android", "galaxytab", "androidtablet",
+  "thinkpad", "xps", "latitude", "alienware", "spectre", "elitebook", "omen", "yoga", "legion", "zenbookduo", "rog",
+  "surfacelaptop", "surfacelaptopstudio", "surfacepro", "razer", "framework", "galaxybook", "predator", "chromebook",
+  "gaminglaptop", "pclaptop", "pctower", "pcdesktop", "pcallinone", "minipc", "browser"];
+/** The picture for a device, from what it is (kind/form) and, when known, who made it and its model name. */
+function lookFor(kind, form, maker, model) {
+  const m = String(model || "").toLowerCase(), mk = String(maker || "").toLowerCase();
+  const has = (...w) => w.some((x) => m.includes(x));
+  if (kind === "mac") {
+    if (has("macbook pro")) return "macbookpro";
+    if (has("macbook air")) return "macbookair";
+    if (has("macbook")) return "macbook";
+    if (m.startsWith("imac")) return "imac";
+    if (has("mac mini")) return "macmini";
+    if (has("mac studio")) return "macstudio";
+    if (has("mac pro")) return "macpro";
+    return { allinone: "imac", mini: "macmini", studio: "macstudio", tower: "macpro" }[form] || "macbook";
+  }
+  if (kind === "iphone") return "iphone";
+  if (kind === "ipad") return "ipad";
+  if (kind === "chromebook") return "chromebook";
+  if (kind === "android") return form === "tablet" ? "androidtablet" : "android";
+  if (kind === "windows") {
+    if (has("surface laptop studio")) return "surfacelaptopstudio";
+    if (has("surface laptop")) return "surfacelaptop";
+    if (has("surface pro", "surface go", "surface book")) return "surfacepro";
+    if (has("thinkpad")) return "thinkpad";
+    if (has("legion")) return "legion";
+    if (has("yoga")) return "yoga";
+    if (has("alienware") || mk.includes("alienware")) return "alienware";
+    if (has("xps")) return "xps";
+    if (has("latitude", "precision") && form !== "tower" && form !== "desktop") return "latitude";
+    if (has("spectre")) return "spectre";
+    if (has("elitebook", "probook", "zbook") && form === "laptop") return "elitebook";
+    if (has("omen", "victus")) return form === "laptop" ? "omen" : "pctower";
+    if (has("zenbook duo")) return "zenbookduo";
+    if (has("rog ", "rog-", "zephyrus", "strix", "tuf gaming")) return form === "laptop" ? "rog" : "pctower";
+    if (mk.includes("razer")) return "razer";
+    if (mk.includes("framework")) return "framework";
+    if (has("galaxy book") || (mk.includes("samsung") && form === "laptop")) return "galaxybook";
+    if (has("predator", "helios", "nitro")) return form === "laptop" ? "predator" : "pctower";
+    if (mk.includes("micro-star") || mk === "msi") return form === "laptop" ? "gaminglaptop" : "pctower";
+  }
+  return { laptop: "pclaptop", tablet: kind === "windows" ? "surfacepro" : "androidtablet", allinone: "pcallinone", mini: "minipc",
+    tower: "pctower", desktop: "pcdesktop", phone: "android", studio: "macstudio" }[form] || (kind === "windows" ? "pcdesktop" : "browser");
+}
+/** A device's picture as an <img>. Takes a peer (or anything with kind/form/look/model). */
+function devIcon(p) {
+  p = (p && p.id && peerById(p.id)) || p || {};
+  const look = LOOKS.includes(p.look) ? p.look : lookFor(p.kind, p.form, null, p.model);
+  return `<img class="dev" src="/icons/${look}.svg" alt="" draggable="false">`;
+}
+const peerById = (id) => S.peers.concat(S.offline || []).find((x) => x.id === id);
+const formOf = (id) => (peerById(id) || {}).form;
 
 function render() {
   document.body.classList.toggle("offline", !S.online);
@@ -1986,7 +2092,7 @@ function render() {
     const fav = isFav(p.id);
     const off = !!p.offline;
     const lookalike = !paired && myNames.has(looks(p.name));
-    const html = `<div class="avatar">${fav ? `<span class="star" title="Pinned to the top">${ICONS.star}</span>` : ""}${iconFor(p.kind)}${RING}</div>
+    const html = `<div class="avatar">${fav ? `<span class="star" title="Pinned to the top">${ICONS.star}</span>` : ""}${devIcon(p)}${RING}</div>
       <div class="name">${esc(p.name)}</div><div class="tag ${off ? "" : paired ? "paired" : lookalike ? "warn" : ""}">${off ? "Offline" : paired ? "My device" : lookalike ? "Not your device" : p.kind === "guest" ? "Guest" : "Paired"}</div>`;
     if (!el) {
       el = document.createElement("button");
@@ -2012,7 +2118,8 @@ function render() {
       el.addEventListener("pointerdown", () => FX.pulse(el.querySelector(".avatar"), "tapped", 500));
       fresh.push(el);
     }
-    if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; el.title = p.name; el.setAttribute("aria-label", "Send to " + p.name); }
+    if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; el.setAttribute("aria-label", "Send to " + p.name); }
+    el.title = p.model ? `${p.name} · ${String(p.model).slice(0, 40)}` : p.name; // hover shows e.g. "Mac Studio (2022)"
     el.classList.toggle("mine", paired);
     el.classList.toggle("fav", fav);
     el.classList.toggle("offline", off);
@@ -2022,13 +2129,16 @@ function render() {
   // A new device pops in with a little ping from the beam.
   fresh.forEach((el, i) => setTimeout(() => { if (el.isConnected) { FX.pulse(el.querySelector(".avatar"), "ping", 1000); FX.spark(FX.you(), el.querySelector(".avatar"), { ms: 600 }); } }, 120 + i * 90));
   $("#empty").style.display = S.peers.length || (S.offline || []).length ? "none" : "";
-  $("#empty").innerHTML = S.guest ? `${esc(S.guest.toName)} isn't online right now<small>Ask them to open Beam. This page will connect by itself.</small>`
+  $("#empty").innerHTML = S.replaced ? `Beam is open in another window on this device<small>Only one window can be connected at a time. <a href="#" id="useHere">Use it here</a></small>`
+    : S.guest ? `${esc(S.guest.toName)} isn't online right now<small>Ask them to open Beam. This page will connect by itself.</small>`
     : !S.user && !S.online && ws && ws.readyState === 1 ? "Sign in to use Beam" : S.online
     ? "Looking for devices<small>Open Beam on another device that's signed in as you, or on this WiFi.</small>"
     : "Connecting to Beam…";
   $("#me").innerHTML = S.guest ? `<b>${esc(store.get("guestName", "") || "Guest")}</b><span>Tap ${esc(S.guest.toName)} to send them files</span>`
     : S.pending ? `<b>Choose a device to send ${esc(pendingLabel())}</b><a href="#" id="pcx">Cancel</a>`
     : `<b>${esc(S.name)}</b><span>Visible to your devices</span>${S.peers.length > 1 ? `<a href="#" id="many">Send to several devices</a>` : ""}`;
+  const useHere = $("#useHere");
+  if (useHere) useHere.onclick = (e) => { e.preventDefault(); S.replaced = false; backoff = 1000; connect(true); render(); };
   const many = $("#many");
   if (many) many.onclick = (e) => { e.preventDefault(); chooseWhatMany(); };
   const pcx = $("#pcx");
@@ -2054,7 +2164,7 @@ function pendingLabel() {
 function showRecipients(files, text, title) {
   S.pending = { files, text: text || null };
   render();
-  const list = () => byFavorite(S.peers).map((p) => `<label class="item pick"><span>${iconFor(p.kind)}<span>${esc(p.name)}<small class="sub">${isFav(p.id) ? "Pinned, " : ""}${S.paired[p.id] || p.mine ? "My device" : "Paired"}</small></span></span><input type="checkbox" class="check" value="${p.id}" ${S.pickSel && S.pickSel.has(p.id) ? "checked" : ""}></label>`).join("")
+  const list = () => byFavorite(S.peers).map((p) => `<label class="item pick"><span>${devIcon(p)}<span>${esc(p.name)}<small class="sub">${isFav(p.id) ? "Pinned, " : ""}${S.paired[p.id] || p.mine ? "My device" : "Paired"}</small></span></span><input type="checkbox" class="check" value="${p.id}" ${S.pickSel && S.pickSel.has(p.id) ? "checked" : ""}></label>`).join("")
     || '<div class="item"><span class="sub">Looking for devices… Open Beam on the other device.</span></div>';
   openSheet(`<h2>${esc(title || "Send " + pendingLabel())}</h2>
     <p>${files.length ? fmtSize(files.reduce((a, f) => a + f.size, 0)) + ". " : ""}Pick one device or several.</p>
@@ -2241,6 +2351,8 @@ function renderTx(t) {
           `<button class="btn ghost small" data-copy="${esc(r.text)}">Copy</button></div>`;
       } else if (r.url) {
         body += `<div class="file"><span>${r.path ? `<span class="sub">${esc(r.path)}/</span>` : ""}${esc(r.name)}</span><a class="btn ghost small" href="${r.url}" download="${esc(r.name)}">Save</a></div>`;
+      } else if (r.gone) {
+        body += `<div class="file"><span>${r.path ? `<span class="sub">${esc(r.path)}/</span>` : ""}${esc(r.name)}</span><span class="sub">No longer kept. Ask for it again</span></div>`;
       } else if ("folder" in r) {
         body += `<div class="file"><span>${esc(r.name)}</span><span class="sub">Saved${r.folder ? " in " + esc(r.folder) : ""}</span></div>`;
       } else if (r.nid) {
@@ -2421,6 +2533,23 @@ const FX = {
     }
   },
   // A check mark floats up out of the device you sent to.
+  check(el) {
+    if (!el || document.hidden) return;
+    const r = el.getBoundingClientRect();
+    if (!r.width) return;
+    const d = document.createElement("div");
+    d.className = "done-check";
+    d.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12.5l4 4 8-9"/></svg>';
+    d.style.left = r.left + r.width * 0.84 + "px";
+    d.style.top = r.top + r.height * 0.84 + "px";
+    this.layer().appendChild(d);
+    const frames = this.calm()
+      ? [{ opacity: 0 }, { opacity: 1, offset: 0.1 }, { opacity: 1, offset: 0.85 }, { opacity: 0 }]
+      : [{ transform: "translate(-50%, -50%) scale(.3)", opacity: 0 }, { transform: "translate(-50%, -50%) scale(1.15)", opacity: 1, offset: 0.12 },
+         { transform: "translate(-50%, -50%) scale(1)", opacity: 1, offset: 0.2 }, { transform: "translate(-50%, -50%) scale(1)", opacity: 1, offset: 0.85 },
+         { transform: "translate(-50%, -50%) scale(.85)", opacity: 0 }];
+    d.animate(frames, { duration: 2600, easing: "ease-out", fill: "forwards" }).onfinish = () => d.remove();
+  },
   rise(el, text) {
     if (this.calm() || document.hidden) return;
     const c = this.center(el);
@@ -2468,9 +2597,9 @@ const FX = {
       const target = t.dir === "out" ? peer : el.querySelector(".tx-ico");
       if (peer) this.pulse(peer, "landed", 1100);
       this.pulse(el.querySelector(".tx-ico"), "pop", 700);
-      setTimeout(() => this.burst(target || el.querySelector(".tx-ico"), { n: t.dir === "in" ? 18 : 12, size: t.dir === "in" ? 64 : 50 }), 60);
-      if (t.dir === "in") this.confetti();
-      else if (peer) this.rise(peer, "Sent");
+      // Done: a green check pops onto the device it was with (or the transfer's own icon if that device
+      // isn't on screen), holds a moment and fades. No confetti.
+      setTimeout(() => this.check(peer || target || el.querySelector(".tx-ico")), 80);
     }
     if (t.state === "failed" && prev && prev !== "asking") this.pulse(el, "shake", 600);
   },
@@ -2556,7 +2685,7 @@ function toast(msg) {
   d.className = "toast";
   d.textContent = msg;
   document.body.appendChild(d);
-  setTimeout(() => leave(d, [{ opacity: 1, transform: "translateX(-50%)" }, { opacity: 0, transform: "translate(-50%, -8px) scale(.96)" }], 220), 2400);
+  setTimeout(() => leave(d, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(-8px) scale(.96)" }], 220), 2400);
 }
 
 // ----- sheets -----
@@ -2597,14 +2726,28 @@ function closeSheet() {
 }
 $("#sheet").addEventListener("click", (e) => { if (e.target.id === "sheet") closeSheet(); });
 
+// The "what do you want to send?" menu, laid out like Settings: the device's picture and name at the top
+// (with a star to pin it), then three rows. pic is the circle's contents; pinId is null for "several devices".
+function sendMenu(pic, name, sub, pinId) {
+  const star = (on) => `<button class="send-star ${on ? "on" : ""}" id="pin" aria-label="${on ? "Unpin from the top" : "Pin to the top"}" title="${on ? "Unpin" : "Pin to the top"}">${on ? ICONS.star : ICONS.starLine}</button>`;
+  openSheet(`<div class="send-top"><span class="send-pic">${pic}</span><span class="send-name"><small>Send to</small><b>${name}</b>${sub ? `<small>${sub}</small>` : ""}</span>${pinId ? star(isFav(pinId)) : ""}</div>
+    <div class="group send-rows">
+      <button class="nav" id="pickFiles"><i class="ico">${ICONS.file}</i><span>Files or photos</span>${CHEV}</button>
+      <button class="nav" id="pickFolder"><i class="ico">${ICONS.folder}</i><span>A folder</span>${CHEV}</button>
+      <button class="nav" id="pickText"><i class="ico">${ICONS.text}</i><span>Text or link</span>${CHEV}</button>
+    </div>`);
+  if (pinId) $("#pin").onclick = (e) => {
+    toggleFav(pinId);
+    const on = isFav(pinId), b = e.currentTarget;
+    b.outerHTML = star(on);
+    const nb = $("#pin"); nb.onclick = b.onclick; nb.animate([{ transform: "scale(1.25)" }, { transform: "scale(1)" }], { duration: 260, easing: "cubic-bezier(.3,1.6,.5,1)" });
+    toast(on ? "Pinned to the top" : "Unpinned");
+  };
+}
+
 // "Send to several devices": pick what to send, then tick the devices.
 function chooseWhatMany() {
-  openSheet(`<h2>Send to several devices</h2>
-    <div class="big-choice">
-      <button class="btn ghost" id="pickFiles">${ICONS.file}Files or photos</button>
-      <button class="btn ghost" id="pickFolder">${ICONS.folder}A folder</button>
-      <button class="btn ghost" id="pickText">${ICONS.text}Text or link</button>
-    </div>`);
+  sendMenu(ICONS.many, "Several devices", null, null);
   const pick = (folder) => () => {
     closeSheet();
     const inp = $(folder ? "#folderPick" : "#filePick");
@@ -2627,13 +2770,7 @@ function chooseWhat(peerId) {
   const p = S.peers.find((x) => x.id === peerId);
   if (!p) { const o = (S.offline || []).find((x) => x.id === peerId); if (o) offlineDevice(o); return; }
   if (S.pending) { const v = S.pending; S.pending = null; closeSheet(); render(); return sendItems(p, v.files || [], v.text || null); }
-  openSheet(`<div class="send-head"><h2>Send to ${esc(p.name)}</h2><button class="btn ghost small pin ${isFav(p.id) ? "on" : ""}" id="pin">${ICONS.star}${isFav(p.id) ? "Pinned" : "Pin to top"}</button></div>
-    <div class="big-choice">
-      <button class="btn ghost" id="pickFiles">${ICONS.file}Files or photos</button>
-      <button class="btn ghost" id="pickFolder">${ICONS.folder}A folder</button>
-      <button class="btn ghost" id="pickText">${ICONS.text}Text or link</button>
-    </div>`);
-  $("#pin").onclick = () => { toggleFav(p.id); const on = isFav(p.id); $("#pin").classList.toggle("on", on); $("#pin").innerHTML = ICONS.star + (on ? "Pinned" : "Pin to top"); toast(on ? p.name + " pinned to the top" : p.name + " unpinned"); };
+  sendMenu(devIcon(p), esc(p.name), p.model ? esc(p.model) : null, p.id);
   const pick = (folder) => () => {
     closeSheet();
     const inp = $(folder ? "#folderPick" : "#filePick");
@@ -2731,7 +2868,7 @@ function promptIncoming(t) {
   prompts.add(t.tid);
   const what = describeItems(t.items), kind = itemsKind(t.items);
   notify(t.tid, t.peer.name + " wants to send you " + what, (t.total ? fmtSize(t.total) + " · " : "") + "Device " + shortId(t.peer.id), true,
-    { from: t.peer.name, device: t.peer.kind || "", what, kind, size: t.total ? fmtSize(t.total) : "", count: t.items.length, mine: !!t.peer.paired });
+    { from: t.peer.name, device: formOf(t.peer.id) || t.peer.kind || "", what, kind, size: t.total ? fmtSize(t.total) : "", count: t.items.length, mine: !!t.peer.paired });
   if (!$("#sheet").hidden) return; // the transfer card has Accept/Decline too
   const one = t.items.length === 1 ? t.items[0] : null;
   const shown = t.items.slice(0, 4);
@@ -2741,7 +2878,7 @@ function promptIncoming(t) {
   const meta = [t.total ? fmtSize(t.total) : "", one ? FILE_KINDS[kind].label : kind === "folder" ? t.items.length + (t.items.length === 1 ? " file" : " files") : ""].filter(Boolean).join(" · ");
   openSheet(`<div class="ask">
     <div class="ask-from">
-      <div class="ask-avatar${t.peer.paired ? " mine" : ""}"><span class="ask-wave"></span><span class="ask-wave"></span>${iconFor(t.peer.kind)}</div>
+      <div class="ask-avatar${t.peer.paired ? " mine" : ""}"><span class="ask-wave"></span><span class="ask-wave"></span>${devIcon(t.peer)}</div>
       <h2>${esc(t.peer.name)}</h2>
       <p class="ask-sub">wants to send you</p>
     </div>
@@ -2813,11 +2950,6 @@ function settingsPage(title, body, onOpen) {
 function bindSettingInputs() {
   document.querySelectorAll("#sheet input.toggle, #nm").forEach((el) => el.addEventListener("change", saveSettings));
 }
-function receivingSummary() {
-  const where = native ? (S.saveDir ? S.saveDir.name : "Downloads") : store.get("saveDirName", null) || (canSaveToDisk ? "Downloads" : "Save as each arrives");
-  return `Saves to ${esc(where)}. Auto-accept ${S.autoAccept ? "on" : "off"}`;
-}
-
 function showSettings() {
   S.inSettings = true;
   const pairedN = Object.keys(S.paired).length;
@@ -2828,7 +2960,7 @@ function showSettings() {
     <h3>This device</h3>
     <div class="group">
       <label class="opt field"><i class="ico">${SET_ICONS.name}</i><span>Name</span><input type="text" id="nm" maxlength="40" value="${esc(S.name)}" aria-label="Device name"></label>
-      ${navRow("rxPage", "receive", "Receiving", receivingSummary())}
+      ${navRow("rxPage", "receive", "Receiving")}
       ${navRow("pairPage", "pair", "Paired devices", pairedN ? pairedN + " paired" : "Send with someone else's device")}
     </div>
 
@@ -2842,8 +2974,8 @@ function showSettings() {
 
     <h3>Help</h3>
     <div class="group">
-      ${navRow("hist", "history", "Transfer history", "What this device sent and received")}
-      ${navRow("ctest", "test", "Test connection", "Server, relay and your devices")}
+      ${navRow("hist", "history", "Transfer history")}
+      ${navRow("ctest", "test", "Test connection")}
       ${native ? navRow("upd", "update", "Check for updates", `<span id="appVer">${S.appVersion ? "Version " + esc(S.appVersion) : "Beam for " + (nativeKind === "windows" ? "Windows" : "Mac")}</span>`) : ""}
     </div>
     <p class="hint">Device code ${shortId(Id.id)}</p>
@@ -3246,7 +3378,7 @@ function showPeople() {
 
 // The code rides in the part of the link after "#", which browsers never send to any server, so it
 // doesn't end up in server or proxy logs. The app removes it from the address bar as soon as it opens.
-const inviteLink = (user, code) => `${location.origin}/#join=${encodeURIComponent(user)}~${encodeURIComponent(code)}`;
+const inviteLink = (user, code) => `${SERVER}/#join=${encodeURIComponent(user)}~${encodeURIComponent(code)}`;
 function showInvite(m) {
   S.inviteOpen = true;
   const link = inviteLink(m.user, m.code);
@@ -3269,7 +3401,20 @@ async function loadQr() {
   if (!window.qrcode) await new Promise((res, rej) => { const sc = document.createElement("script"); sc.src = "/qrcode.js"; sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); }).catch(() => {});
   return !!window.qrcode;
 }
+// If the server doesn't answer a two-step request (an older server that doesn't know it), say so after a few
+// seconds instead of leaving the button doing nothing.
+function tfaWait() {
+  clearTimeout(S.tfaTimer);
+  S.tfaTimer = setTimeout(() => {
+    if (!S.tfaOpen) return;
+    const e = $("#tfaErr"), b = $("#tfaGo");
+    const msg = "Beam's server didn't answer. It's probably still on an older version without two-step sign-in. On GitHub, check that the latest \u201cDeploy server\u201d run finished with a green tick, then try again.";
+    if (e) { e.textContent = msg; e.hidden = false; } else toast("Beam's server didn't answer. It may need updating");
+    if (b) b.disabled = false;
+  }, 8000);
+}
 function showTfa(step) {
+  clearTimeout(S.tfaTimer);
   S.tfaOpen = true;
   S.tfaStep = step || null;
   const on = !!(S.user && S.user.tfa);
@@ -3300,7 +3445,7 @@ function showTfa(step) {
       <div class="actions"><button class="btn ghost" id="tfaCx">Cancel</button><button class="btn primary" id="tfaGo">Turn on</button></div>`, close);
     loadQr().then((ok) => { if (!ok || !$("#tfaQr")) return; const q = qrcode(0, "M"); q.addData(step.setup.uri); q.make(); $("#tfaQr").innerHTML = q.createSvgTag({ cellSize: 6, margin: 3, scalable: true }); });
     $("#tfaCx").onclick = () => showTfa();
-    $("#tfaGo").onclick = () => { $("#tfaGo").disabled = true; $("#tfaErr").hidden = true; wsSend({ t: "2fa-enable", code: $("#tfaCode").value.trim() }); };
+    $("#tfaGo").onclick = () => { $("#tfaGo").disabled = true; $("#tfaErr").hidden = true; wsSend({ t: "2fa-enable", code: $("#tfaCode").value.trim() }); tfaWait(); };
     $("#tfaCode").focus();
     return;
   }
@@ -3308,9 +3453,13 @@ function showTfa(step) {
     openSheet(`<h2>Two-step sign-in</h2>
       <p>Signing in on a new device will need your PIN <b>and</b> a 6-digit code from an authenticator app on your phone. Someone who learns your PIN still can't get in.</p>
       <p class="hint">Devices you're already signed in on aren't affected.</p>
+      <div class="alert tfa-err" id="tfaErr" role="alert" hidden></div>
       <div class="actions"><button class="btn ghost" id="tfaCx">Not now</button><button class="btn primary" id="tfaGo">Set up</button></div>`, close);
     $("#tfaCx").onclick = closeSheet;
-    $("#tfaGo").onclick = () => { $("#tfaGo").disabled = true; wsSend({ t: "2fa-begin" }); };
+    $("#tfaGo").onclick = () => {
+      if (!ws || ws.readyState !== 1) { $("#tfaErr").textContent = "Beam isn't connected right now. Check your connection and try again."; $("#tfaErr").hidden = false; return; }
+      $("#tfaGo").disabled = true; $("#tfaErr").hidden = true; wsSend({ t: "2fa-begin" }); tfaWait();
+    };
     return;
   }
   const pinAttrs = 'inputmode="numeric" autocomplete="off" maxlength="12"';
@@ -3320,7 +3469,7 @@ function showTfa(step) {
     <input type="password" id="tfaPin" placeholder="PIN" ${pinAttrs}>
     ${codeIn("Code from the app, or a recovery code")}${err}
     <div class="actions"><button class="btn danger" id="tfaOff">Turn off</button><button class="btn ghost" id="tfaNew">New recovery codes</button><button class="btn primary" id="tfaCx">Done</button></div>`, close);
-  const go = (t) => { $("#tfaErr").hidden = true; wsSend({ t, pin: $("#tfaPin").value, code: $("#tfaCode").value.trim() }); };
+  const go = (t) => { $("#tfaErr").hidden = true; wsSend({ t, pin: $("#tfaPin").value, code: $("#tfaCode").value.trim() }); tfaWait(); };
   $("#tfaOff").onclick = () => { if (confirm("Turn off two-step sign-in? New devices will need only your PIN.")) go("2fa-off"); };
   $("#tfaNew").onclick = () => go("2fa-new-codes");
   $("#tfaCx").onclick = closeSheet;

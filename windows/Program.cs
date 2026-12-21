@@ -25,6 +25,20 @@ namespace Beam
 {
     static class Program
     {
+        /// <summary>Unexpected errors go to %LOCALAPPDATA%\Beam\errors.log (kept small) instead of closing Beam.</summary>
+        internal static void CrashLog(string kind, Exception e)
+        {
+            try
+            {
+                var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Beam");
+                Directory.CreateDirectory(dir);
+                var log = Path.Combine(dir, "errors.log");
+                if (File.Exists(log) && new FileInfo(log).Length > 256 * 1024) File.Delete(log);
+                File.AppendAllText(log, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} [{kind}] {e}{Environment.NewLine}{Environment.NewLine}");
+            }
+            catch { }
+        }
+
         public const string Server = "__BEAM_URL__";
         public const string Repo = "__REPO__";
 
@@ -56,6 +70,16 @@ namespace Beam
                 mutex = new Mutex(true, "Beam.SingleInstance", out first);
             }
             using var showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, "Beam.ShowWindow");
+            bool menuLaunch = Array.Exists(args, a => a.Equals("-ExplorerMenu", StringComparison.OrdinalIgnoreCase) || a.Equals("-Embedding", StringComparison.OrdinalIgnoreCase));
+            if (!first && menuLaunch)
+            {
+                // Windows started this copy to answer "Send with Beam" in the Windows 11 right-click menu, but Beam
+                // is already running. Answer Windows here and pass the files to the running Beam; quitting straight
+                // away would leave Explorer waiting for an answer that never comes (so nothing would open).
+                ExplorerMenu.Log("menu launch while Beam is running: forwarding");
+                ExplorerMenu.ServeAndForward();
+                return;
+            }
             if (!first)
             {
                 // Beam is already running: hand it the files (if any) and bring its window up.
@@ -64,33 +88,23 @@ namespace Beam
                     AllowSetForegroundWindow(-1); // let the running Beam bring its "Send to…" card to the front
                     // Right-clicking several files starts one Beam.exe per file, all at once. The first one may
                     // still be starting up (no pipe yet), so keep trying for a while instead of giving up.
-                    bool handed = false;
-                    var until = Environment.TickCount64 + 20000;
-                    while (!handed && Environment.TickCount64 < until)
-                    {
-                        try
-                        {
-                            using var pipe = new NamedPipeClientStream(".", MainForm.PipeName, PipeDirection.Out);
-                            pipe.Connect(2000);
-                            using var w = new StreamWriter(pipe);
-                            foreach (var f in files) w.WriteLine(f);
-                            if (shareText != null) w.WriteLine("TEXT\t" + Convert.ToBase64String(Encoding.UTF8.GetBytes(shareText)));
-                            handed = true;
-                        }
-                        catch { Thread.Sleep(250); }
-                    }
-                    if (!handed) showSignal.Set(); // couldn't hand it over: at least bring Beam up
+                    if (!HandOff(files, shareText, 20000)) showSignal.Set(); // couldn't hand it over: at least bring Beam up
                 }
                 else showSignal.Set(); // opened from the Start menu: show Beam's window
                 return;
             }
 
+            // An unexpected error in one place shouldn't take the whole tray app down: note it and carry on.
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += (_, ev) => CrashLog("ui", ev.Exception);
+            AppDomain.CurrentDomain.UnhandledException += (_, ev) => CrashLog("fatal", ev.ExceptionObject as Exception);
+            System.Threading.Tasks.TaskScheduler.UnobservedTaskException += (_, ev) => { CrashLog("task", ev.Exception); ev.SetObserved(); };
             Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
             // Started by Windows to answer the right-click menu (Beam wasn't running): stay in the tray.
-            bool menuLaunch = Array.Exists(args, a => a.Equals("-ExplorerMenu", StringComparison.OrdinalIgnoreCase) || a.Equals("-Embedding", StringComparison.OrdinalIgnoreCase));
+            if (menuLaunch) ExplorerMenu.Log("menu launch: starting Beam in the tray");
             bool background = menuLaunch || Array.Exists(args, a => a == "--background") || ToastNotificationManagerCompat.WasCurrentProcessToastActivated();
             if (updated) Updater.CleanUp();
             // Something to send: just the "Send to…" card, not Beam's window.
@@ -111,8 +125,132 @@ namespace Beam
             GC.KeepAlive(mutex);
         }
 
+        /// <summary>Gives files (and/or shared text) to the Beam that's already running, through its pipe.</summary>
+        internal static bool HandOff(List<string> files, string text, int waitMs)
+        {
+            // Right-clicking several files starts one Beam.exe per file, all at once. The first one may
+            // still be starting up (no pipe yet), so keep trying for a while instead of giving up.
+            var until = Environment.TickCount64 + waitMs;
+            while (Environment.TickCount64 < until)
+            {
+                try
+                {
+                    using var pipe = new NamedPipeClientStream(".", MainForm.PipeName, PipeDirection.Out);
+                    pipe.Connect(2000);
+                    using var w = new StreamWriter(pipe);
+                    foreach (var f in files) w.WriteLine(f);
+                    if (text != null) w.WriteLine("TEXT\t" + Convert.ToBase64String(Encoding.UTF8.GetBytes(text)));
+                    return true;
+                }
+                catch { Thread.Sleep(250); }
+            }
+            return false;
+        }
+
         [DllImport("user32.dll")]
         static extern bool AllowSetForegroundWindow(int processId);
+    }
+
+    /// What this PC is, from its firmware (SMBIOS): the case type (tower, all-in-one, mini PC, laptop,
+    /// tablet) and the model name ("Surface Laptop 5", "OptiPlex 7090"). Windows' System Information reads the same table.
+    static class Machine
+    {
+        [DllImport("kernel32.dll")] static extern uint GetSystemFirmwareTable(uint provider, uint id, byte[] buf, uint size);
+        static bool loaded;
+        static int chassis = -1;
+        static string maker = "", product = "", version = "";
+
+        static void Load()
+        {
+            if (loaded) return;
+            loaded = true;
+            try
+            {
+                const uint RSMB = 0x52534D42; // "RSMB": the raw SMBIOS table
+                uint n = GetSystemFirmwareTable(RSMB, 0, null, 0);
+                if (n < 8) return;
+                var buf = new byte[n];
+                if (GetSystemFirmwareTable(RSMB, 0, buf, n) != n) return;
+                int end = Math.Min(8 + BitConverter.ToInt32(buf, 4), buf.Length), p = 8;
+                while (p + 4 <= end)
+                {
+                    int type = buf[p], hl = buf[p + 1];
+                    if (hl < 4 || p + hl > end) break;
+                    // After each record's fixed part come its strings, each ending in a zero byte, then one more zero
+                    // (or just two zeros when there are none).
+                    var strings = new List<string>();
+                    int q = p + hl;
+                    if (q + 1 < end && buf[q] == 0 && buf[q + 1] == 0) q += 2;
+                    else
+                        while (q < end)
+                        {
+                            int s0 = q;
+                            while (q < end && buf[q] != 0) q++;
+                            if (q == s0) { q++; break; }
+                            strings.Add(Encoding.ASCII.GetString(buf, s0, q - s0).Trim());
+                            q++;
+                        }
+                    string Str(int i) => i >= 1 && i <= strings.Count ? strings[i - 1] : "";
+                    if (type == 1 && hl > 6) { maker = Str(buf[p + 4]); product = Str(buf[p + 5]); version = Str(buf[p + 6]); }
+                    if (type == 3 && hl > 5 && chassis < 0) chassis = buf[p + 5] & 0x7F;
+                    if (type == 127) break;
+                    p = q;
+                }
+            }
+            catch { }
+        }
+
+        /// laptop, tablet, allinone, mini, tower or desktop.
+        public static string Form()
+        {
+            Load();
+            switch (chassis)
+            {
+                case 8: case 9: case 10: case 14: case 31: return "laptop";  // portable, laptop, notebook, sub-notebook, convertible
+                case 30: case 32: return "tablet";                           // tablet, detachable (Surface Pro)
+                case 13: return "allinone";
+                case 15: case 16: case 35: case 36: return "mini";           // space-saving, lunch box, mini PC, stick PC
+                case 6: case 7: case 17: case 23: return "tower";            // mini tower, tower, main server chassis, rack
+                case 3: case 4: case 5: return HasBattery() ? "laptop" : "desktop";
+            }
+            return HasBattery() ? "laptop" : "desktop"; // unknown case type (e.g. a virtual machine)
+        }
+
+        /// The maker ("LENOVO", "Dell Inc.", "Razer"...), or "" when the firmware only has a placeholder.
+        public static string Maker()
+        {
+            Load();
+            var junk = new[] { "system manufacturer", "to be filled by o.e.m.", "default string", "o.e.m.", "" };
+            if (junk.Any(j => maker.Equals(j, StringComparison.OrdinalIgnoreCase))) return "";
+            var clean = new string(maker.Where(ch => char.IsLetterOrDigit(ch) || " (),.-".IndexOf(ch) >= 0).ToArray()).Trim();
+            return clean.Length > 40 ? clean.Substring(0, 40) : clean;
+        }
+
+        /// The model name, or "" when the firmware only has a placeholder.
+        public static string Model()
+        {
+            Load();
+            // Lenovo keeps the friendly name ("ThinkPad X1 Carbon Gen 11") in the version field.
+            string m = maker.IndexOf("lenovo", StringComparison.OrdinalIgnoreCase) >= 0 && version.Length > 0 ? version : product;
+            var junk = new[] { "system product name", "to be filled by o.e.m.", "default string", "all series", "not applicable", "none", "x.x", "type1productconfigid" };
+            if (m.Length == 0 || junk.Any(j => m.Equals(j, StringComparison.OrdinalIgnoreCase))) return "";
+            if (System.Text.RegularExpressions.Regex.IsMatch(m, "^[A-Z0-9-]{6,}$")) return ""; // a part number, not a name
+            var clean = new string(m.Where(ch => char.IsLetterOrDigit(ch) || " (),.-".IndexOf(ch) >= 0).ToArray()).Trim();
+            return clean.Length > 40 ? clean.Substring(0, 40) : clean;
+        }
+
+        static bool HasBattery()
+        {
+            try { return Power.GetSystemPowerStatus(out var st) && st.BatteryFlag != 128 && st.BatteryFlag != 255; }
+            catch { return false; }
+        }
+    }
+
+    static class Power
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SYSTEM_POWER_STATUS { public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag; public int BatteryLifeTime, BatteryFullLifeTime; }
+        [DllImport("kernel32.dll")] public static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS s);
     }
 
     sealed class MainForm : Form
@@ -122,9 +260,21 @@ namespace Beam
         readonly ToolStripMenuItem startupItem = new ToolStripMenuItem("Start with Windows");
         readonly Dictionary<string, (FileStream stream, string path)> saves = new();
         readonly HashSet<string> savedPaths = new(StringComparer.OrdinalIgnoreCase);
+        readonly Queue<string> savedOrder = new();
+        /// Remembers a file Beam saved (so "Show in folder" may open it), keeping only the latest 2,000.
+        void RememberSaved(string full)
+        {
+            if (!savedPaths.Add(full)) return;
+            savedOrder.Enqueue(full);
+            while (savedOrder.Count > 2000) savedPaths.Remove(savedOrder.Dequeue());
+        }
         // Files and folders handed to the page this session: only these can be kept for a restart.
         readonly HashSet<string> handed = new(StringComparer.OrdinalIgnoreCase);
         readonly Uri server = new Uri(Program.Server);
+        /// <summary>Where the window's own copy of Beam's screens is shown from. A reserved name that never exists
+        /// on the internet: every request to it is answered by Beam itself, from the files built into the app.</summary>
+        static readonly Uri local = new Uri("https://beam-app.example");
+        bool usingLocal;
         bool online, quitting, pageReady;
         public bool Busy;
         public bool SignedIn;
@@ -137,6 +287,7 @@ namespace Beam
         readonly Updater updater;
         readonly ToolStripMenuItem updateItem = new ToolStripMenuItem("Check for updates");
         readonly ToolStripMenuItem shareItem = new ToolStripMenuItem("Add Beam to the Share and right-click menus") { Visible = false };
+        readonly ToolStripMenuItem repairItem = new ToolStripMenuItem("Repair Share menu") { Visible = false };
         CoreWebView2Environment env;
         readonly List<string> shareQueue = new();
         System.Windows.Forms.Timer shareTimer;
@@ -198,6 +349,8 @@ namespace Beam
             menu.Items.Add(updateItem);
             shareItem.Click += (s, e) => AddToShareMenu(true);
             menu.Items.Add(shareItem);
+            repairItem.Click += (s, e) => RepairShareMenu();
+            menu.Items.Add(repairItem);
             menu.Items.Add(new ToolStripMenuItem("Version 1.0." + Updater.Current) { Enabled = false });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Quit Beam", null, (s, e) => Quit());
@@ -257,6 +410,20 @@ namespace Beam
                 return;
             }
             var core = web.CoreWebView2;
+            // Tell the page what this PC is (laptop or desktop) before any of its code runs,
+            // so other devices show the right icon.
+            try { await core.AddScriptToExecuteOnDocumentCreatedAsync("window.beamForm = " + JsonSerializer.Serialize(Machine.Form()) + "; window.beamModel = " + JsonSerializer.Serialize(Machine.Model()) + "; window.beamMaker = " + JsonSerializer.Serialize(Machine.Maker()) + "; window.beamServer = " + JsonSerializer.Serialize(server.GetLeftPart(UriPartial.Authority)) + ";"); } catch { }
+            // Show the screens built into the app (works offline); an app built without them uses the server's.
+            usingLocal = LocalPages.Has("index.html");
+            if (usingLocal)
+            {
+                core.AddWebResourceRequestedFilter(local.GetLeftPart(UriPartial.Authority) + "/*", CoreWebView2WebResourceContext.All);
+                core.WebResourceRequested += (s, e) =>
+                {
+                    try { e.Response = LocalPages.Respond(env, e.Request.Uri, server); }
+                    catch (Exception ex) { Program.CrashLog("page", ex); }
+                };
+            }
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.AreDefaultContextMenusEnabled = true;
             core.Settings.IsStatusBarEnabled = false;
@@ -274,22 +441,26 @@ namespace Beam
                 if (shareQueue.Count > 0 || shareTextQueue != null) { shareTimer?.Stop(); shareTimer?.Start(); }
             };
             core.ProcessFailed += (s, e) => { pageReady = false; try { core.Reload(); } catch { } };
-            core.Navigate(Program.Server + "/?app=windows");
+            core.Navigate(usingLocal ? local.GetLeftPart(UriPartial.Authority) + "/index.html?app=windows" : Program.Server + "/?app=windows");
         }
 
         /// <summary>Beam's own server. Only it may talk to the app (save keys, files, settings…).</summary>
-        bool IsServer(string uri) =>
-            Uri.TryCreate(uri, UriKind.Absolute, out var u) && u.Scheme == server.Scheme && u.Host == server.Host && u.Port == server.Port;
+        /// <summary>Beam's own page: the copy built into the app, or (for an app built without one) the server's.</summary>
+        bool IsServer(string uri)
+        {
+            var page = usingLocal ? local : server;
+            return Uri.TryCreate(uri, UriKind.Absolute, out var u) && u.Scheme == page.Scheme && u.Host == page.Host && u.Port == page.Port;
+        }
 
-        /// <summary>What the window may show: Beam's server, plus downloads Beam makes itself (blob:) and blank pages.
+        /// <summary>What the window may show: Beam's page, plus downloads Beam makes itself (blob:) and blank pages.
         /// Never data: pages, which could otherwise run their own script inside Beam's window.</summary>
         bool IsOurs(string uri) =>
-            uri.StartsWith("blob:" + server.GetLeftPart(UriPartial.Authority) + "/", StringComparison.OrdinalIgnoreCase) || uri == "about:blank" || IsServer(uri);
+            uri.StartsWith("blob:" + (usingLocal ? local : server).GetLeftPart(UriPartial.Authority) + "/", StringComparison.OrdinalIgnoreCase) || uri == "about:blank" || IsServer(uri);
 
         static void OpenExternal(string uri)
         {
             if (Uri.TryCreate(uri, UriKind.Absolute, out var u) && (u.Scheme == "http" || u.Scheme == "https" || u.Scheme == "mailto"))
-                Process.Start(new ProcessStartInfo(u.AbsoluteUri) { UseShellExecute = true });
+                Process.Start(new ProcessStartInfo(u.AbsoluteUri) { UseShellExecute = true })?.Dispose();
         }
 
         void RetryLater()
@@ -314,10 +485,20 @@ namespace Beam
         void CheckShareMenu()
         {
             if (!Installer.IsInstalledCopy || !ShareMenu.Available) return;
+            ShareMenu.PlaceIcons(); // also repairs the icons for copies registered before they were placed
             var state = ShareMenu.State();
             shareItem.Visible = state == ShareMenu.Status.Missing;
+            repairItem.Visible = state != ShareMenu.Status.Missing;
             if (state == ShareMenu.Status.Current) return;
-            if (state == ShareMenu.Status.Outdated) { AddToShareMenu(false); return; } // already trusted: update quietly
+            if (state == ShareMenu.Status.Outdated)
+            {
+                using var rk = Registry.CurrentUser.CreateSubKey(@"Software\Beam");
+                // We already asked Windows for this version and Beam has restarted since, but it's still not in
+                // place: Windows is stuck on an older copy. Repair rather than piling another update on top.
+                if ((rk.GetValue("shareRequested") as string) == ShareMenu.PackageVersionText) { OfferRepair(); return; }
+                AddToShareMenu(false); // already trusted: update quietly
+                return;
+            }
             using var k = Registry.CurrentUser.CreateSubKey(@"Software\Beam");
             if (k.GetValue("shareMenuAsked") != null) return;
             k.SetValue("shareMenuAsked", 1);
@@ -331,12 +512,45 @@ namespace Beam
         async void AddToShareMenu(bool askPermission)
         {
             shareItem.Enabled = false;
-            string error = await ShareMenu.Register(askPermission);
+            string error;
+            try { error = await ShareMenu.Register(askPermission); }
+            catch (Exception e) { Program.CrashLog("share", e); error = e.Message; }
             shareItem.Enabled = true;
             shareItem.Visible = ShareMenu.State() == ShareMenu.Status.Missing;
+            if (ShareMenu.NeedsRepair) { OfferRepair(); return; }
             if (!askPermission) return;
             if (error == null) Balloon("Beam is in the Share menu", "In Photos or File Explorer, choose Share, then Beam. \"Send with Beam\" joins the right-click menu the next time Beam starts.");
             else Balloon("Couldn't add Beam to the Share menu", error);
+        }
+
+        /// Windows is stuck on an old copy of the Share package. Ask once per version (it needs admin), and keep
+        /// "Repair Share menu" in the tray menu for later.
+        void OfferRepair()
+        {
+            repairItem.Visible = true;
+            using var k = Registry.CurrentUser.CreateSubKey(@"Software\Beam");
+            if ((k.GetValue("shareRepairAsked") as string) == ShareMenu.PackageVersionText) return;
+            k.SetValue("shareRepairAsked", ShareMenu.PackageVersionText);
+            ShowMain();
+            var answer = MessageBox.Show(this,
+                "Beam's Share menu needs a quick repair.\n\nWindows is holding on to an old, half-installed copy of it, which stops the newest one from installing. Beam can clear it out and set the Share menu up fresh.\n\nWindows will ask for permission once.",
+                "Beam", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+            if (answer == DialogResult.Yes) RepairShareMenu();
+        }
+
+        async void RepairShareMenu()
+        {
+            repairItem.Enabled = false;
+            string error;
+            try { error = await ShareMenu.Repair(); }
+            catch (Exception e) { Program.CrashLog("repair", e); error = e.Message; }
+            repairItem.Enabled = true;
+            var state = ShareMenu.State();
+            shareItem.Visible = state == ShareMenu.Status.Missing;
+            if (error == null && state == ShareMenu.Status.Current)
+                Balloon("Share menu repaired", "Beam is back in the Share and right-click menus.");
+            else
+                Balloon("Couldn't finish the repair", (error ?? "The Share menu will finish setting up the next time Beam starts.") + " You can try again from the Beam icon in the tray.");
         }
 
         // ---------- "Send with Beam" from File Explorer ----------
@@ -520,7 +734,7 @@ namespace Beam
         public void RestartForUpdate(string exe)
         {
             var args = "--updated" + (Visible ? "" : " --background");
-            try { Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false }); } catch { return; }
+            try { Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false })?.Dispose(); } catch { return; }
             Quit();
         }
 
@@ -666,11 +880,11 @@ namespace Beam
                         if (syncSaves.Remove(id, out var ss))
                         {
                             var final = FinishSyncSave(done.path, ss);
-                            savedPaths.Add(Path.GetFullPath(final));
+                            RememberSaved(Path.GetFullPath(final));
                             Js($"beamNative.saved({Q(id)}, {Q(final)})");
                             break;
                         }
-                        savedPaths.Add(Path.GetFullPath(done.path));
+                        RememberSaved(Path.GetFullPath(done.path));
                         Js($"beamNative.saved({Q(id)}, {Q(done.path)})");
                         if (Converter.Enabled && Converter.Wants(done.path)) ConvertLater(id, done.path);
                     }
@@ -682,7 +896,7 @@ namespace Beam
                     // Only files Beam saved itself, in Downloads or the chosen folder.
                     var path = Str("path");
                     if (path != null && File.Exists(path) && (savedPaths.Contains(Path.GetFullPath(path)) || Path.GetFullPath(path).StartsWith(Downloads() + "\\", StringComparison.OrdinalIgnoreCase) || Path.GetFullPath(path).StartsWith(SaveRoot().TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)))
-                        Process.Start("explorer.exe", $"/select,\"{Path.GetFullPath(path)}\"");
+                        Process.Start("explorer.exe", $"/select,\"{Path.GetFullPath(path)}\"")?.Dispose();
                     break;
                 case "setConvert":
                     Converter.Enabled = d.TryGetProperty("on", out var cv) && cv.ValueKind == JsonValueKind.True;
@@ -902,7 +1116,7 @@ namespace Beam
                 {
                     if (result != null)
                     {
-                        savedPaths.Add(Path.GetFullPath(result));
+                        RememberSaved(Path.GetFullPath(result));
                         Js($"beamNative.converted({Q(id)}, {Q(result)})");
                     }
                     else
@@ -1259,6 +1473,7 @@ namespace Beam
                 {
                     var clsid = Clsid;
                     int hr = CoRegisterClassObject(ref clsid, new Factory(), 4 /* CLSCTX_LOCAL_SERVER */, 1 /* REGCLS_MULTIPLEUSE */, out cookie);
+                    Log("menu handler registered: hr=0x" + hr.ToString("X8"));
                     if (hr != 0) return;
                     Thread.Sleep(Timeout.Infinite); // keeps the apartment (and the registration) alive
                 }
@@ -1268,12 +1483,68 @@ namespace Beam
             t.Start();
         }
 
+        static bool forwarding;
+        static long lastUse;
+
+        /// <summary>
+        /// For a copy of Beam that Windows started just to answer the right-click menu while Beam is already
+        /// running: answer Windows from here, pass whatever was picked to the running Beam, then quit once idle.
+        /// </summary>
+        public static void ServeAndForward()
+        {
+            forwarding = true;
+            lastUse = Environment.TickCount64;
+            // Answer on a free-threaded thread: Main's thread can't take Windows' calls while it waits.
+            var t = new Thread(() =>
+            {
+                try
+                {
+                    var clsid = Clsid;
+                    int hr = CoRegisterClassObject(ref clsid, new Factory(), 4 /* CLSCTX_LOCAL_SERVER */, 1 /* REGCLS_MULTIPLEUSE */, out cookie);
+                    Log("forwarder registered: hr=0x" + hr.ToString("X8"));
+                    if (hr != 0) return;
+                    // Stay up while Explorer may still be asking (it can ask several times per right-click), then quit.
+                    var started = Environment.TickCount64;
+                    while (Environment.TickCount64 - Interlocked.Read(ref lastUse) < 15000 && Environment.TickCount64 - started < 120000) Thread.Sleep(250);
+                }
+                catch (Exception e) { Log("forwarder failed: " + e.Message); }
+            }) { IsBackground = false, Name = "Beam right-click menu (forwarding)" };
+            t.SetApartmentState(ApartmentState.MTA);
+            t.Start();
+            t.Join();
+        }
+
         internal static void Send(List<string> paths)
         {
+            Interlocked.Exchange(ref lastUse, Environment.TickCount64);
+            Log($"Send with Beam: {paths.Count} item(s)" + (forwarding ? ", handing to the running Beam" : ""));
+            if (paths.Count == 0) return;
+            if (forwarding)
+            {
+                AllowSetForegroundWindow(-1); // let the running Beam bring its "Send to…" card to the front
+                if (!Program.HandOff(paths, null, 10000)) Log("couldn't reach the running Beam");
+                return;
+            }
             var f = form;
-            if (f == null || paths.Count == 0) return;
-            try { f.BeginInvoke(new Action(() => f.QueueShare(paths))); } catch { }
+            if (f == null) { Log("no window yet"); return; }
+            try { f.BeginInvoke(new Action(() => f.QueueShare(paths))); } catch (Exception e) { Log("couldn't open the card: " + e.Message); }
         }
+
+        /// <summary>A short log of right-click menu activity (%LOCALAPPDATA%\Beam\menu.log), for troubleshooting.</summary>
+        internal static void Log(string line)
+        {
+            try
+            {
+                var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Beam");
+                Directory.CreateDirectory(dir);
+                var log = Path.Combine(dir, "menu.log");
+                if (File.Exists(log) && new FileInfo(log).Length > 64 * 1024) File.Delete(log);
+                File.AppendAllText(log, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} [{Environment.ProcessId}] {line}{Environment.NewLine}");
+            }
+            catch { }
+        }
+
+        [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int processId);
 
         [DllImport("ole32.dll")]
         static extern int CoRegisterClassObject(ref Guid rclsid, [MarshalAs(UnmanagedType.IUnknown)] object pUnk, uint dwClsContext, uint flags, out uint lpdwRegister);
@@ -1378,7 +1649,8 @@ namespace Beam
     static class ShareMenu
     {
         const string PackageName = "Beam.Share", Publisher = "CN=Beam Share";
-        const string PackageVersion = "1.0.3.0"; // keep in step with identity/AppxManifest.xml
+        const string PackageVersion = "1.0.4.0"; // keep in step with identity/AppxManifest.xml
+        public static string PackageVersionText => PackageVersion;
         public enum Status { Missing, Outdated, Current }
 
         static string Dir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Beam", "identity");
@@ -1421,8 +1693,41 @@ namespace Beam
             catch { return false; }
         }
 
+        /// <summary>
+        /// Puts the package's icons (Assets\*.png and the resources.pri that indexes them) next to Beam.exe.
+        /// With an external location, Windows looks for the files the manifest names (like the logo) in that
+        /// folder, not inside the package, so without these the Share window shows Beam as a blank page.
+        /// </summary>
+        public static void PlaceIcons()
+        {
+            try
+            {
+                var msix = Resource("Beam.share.msix");
+                if (msix == null) return;
+                var root = Path.GetFullPath(Installer.Dir) + Path.DirectorySeparatorChar;
+                using var zip = new System.IO.Compression.ZipArchive(new MemoryStream(msix), System.IO.Compression.ZipArchiveMode.Read);
+                foreach (var e in zip.Entries)
+                {
+                    var name = Uri.UnescapeDataString(e.FullName).Replace('/', Path.DirectorySeparatorChar);
+                    bool icon = name.StartsWith("Assets" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) && name.EndsWith(".png", StringComparison.OrdinalIgnoreCase);
+                    if (!icon && !name.Equals("resources.pri", StringComparison.OrdinalIgnoreCase)) continue;
+                    var dest = Path.GetFullPath(Path.Combine(root, name));
+                    if (!dest.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue; // stay inside Beam's folder
+                    if (File.Exists(dest) && new FileInfo(dest).Length == e.Length) continue;
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                    using var src = e.Open();
+                    using var dst = File.Create(dest);
+                    src.CopyTo(dst);
+                }
+            }
+            catch { }
+        }
+
         /// <returns>null when Beam is in the Share menu, otherwise what went wrong.</returns>
-        public static async Task<string> Register(bool askPermission)
+        /// <summary>Set when Windows refused because an old copy of the package is stuck; Repair() fixes it.</summary>
+        public static bool NeedsRepair;
+
+        public static async Task<string> Register(bool askPermission, bool defer = true)
         {
             try
             {
@@ -1454,22 +1759,74 @@ namespace Beam
                     if (!ok || !Trusted(cert)) return "Windows didn't give permission, so Beam can't add itself to the Share menu. You can try again from the Beam icon in the tray.";
                 }
 
+                PlaceIcons();
                 var options = new AddPackageOptions
                 {
                     ExternalLocationUri = new Uri(Installer.Dir + Path.DirectorySeparatorChar),
                     // Beam itself is running with this identity: finish the update when it next restarts.
-                    DeferRegistrationWhenPackagesAreInUse = true,
+                    DeferRegistrationWhenPackagesAreInUse = defer,
                     // Replace whatever version is there (older, newer or half-installed) instead of refusing
                     // with "a higher version of the package is already installed".
                     ForceUpdateFromAnyVersion = true,
                 };
                 var result = await new PackageManager().AddPackageByUriAsync(new Uri(msixPath), options);
-                return result.IsRegistered || result.ExtendedErrorCode == null ? null : "Windows said: " + (result.ErrorText ?? "unknown error");
+                if (result.IsRegistered || result.ExtendedErrorCode == null)
+                {
+                    // Remember what we asked for. If it was deferred and still isn't in place after Beam restarts,
+                    // Windows is stuck on an older copy, and Beam repairs it instead of piling another update on top.
+                    using var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Beam");
+                    k.SetValue("shareRequested", PackageVersion);
+                    return null;
+                }
+                // 0x80073D06: "a higher version is already installed", from a half-finished older update.
+                if ((uint)result.ExtendedErrorCode.HResult == 0x80073D06) NeedsRepair = true;
+                return "Windows said: " + (result.ErrorText ?? "unknown error");
             }
             catch (Exception e)
             {
                 return e.Message;
             }
+        }
+
+        /// <summary>
+        /// Clears every copy of Beam's Share package Windows has (registered, staged or stuck half-way, for any
+        /// user on this PC) and installs the current one fresh. Removing other users' copies needs admin, so
+        /// Windows asks for permission once. This is the fix for "a higher version is already installed".
+        /// </summary>
+        public static async Task<string> Repair()
+        {
+            try
+            {
+                var p0 = Registered();
+                var publisherId = p0?.Id.PublisherId ?? "af6r1gf5kzyv8";
+                // Old versions by name too: a stuck staged copy doesn't always show up in the list.
+                var names = string.Join(",", Enumerable.Range(0, 40).Select(i => $"'Beam.Share_1.0.{i}.0_neutral__{publisherId}'"));
+                var script =
+                    "$ErrorActionPreference = 'SilentlyContinue'\n" +
+                    "Get-AppxPackage -AllUsers -Name 'Beam.Share' | ForEach-Object { Remove-AppxPackage -Package $_.PackageFullName -AllUsers }\n" +
+                    $"foreach ($n in @({names})) {{ Remove-AppxPackage -Package $n -AllUsers }}\n";
+                var ps1 = Path.Combine(Dir, "repair-share.ps1");
+                Directory.CreateDirectory(Dir);
+                File.WriteAllText(ps1, script);
+                bool ran = await Task.Run(() =>
+                {
+                    try
+                    {
+                        using var p = Process.Start(new ProcessStartInfo("powershell.exe", $"-NoProfile -ExecutionPolicy Bypass -File \"{ps1}\"")
+                        { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden });
+                        p.WaitForExit();
+                        return true;
+                    }
+                    catch { return false; } // permission declined
+                });
+                try { File.Delete(ps1); } catch { }
+                if (!ran) return "Windows didn't give permission, so the Share menu wasn't repaired.";
+                NeedsRepair = false;
+                // Nothing of ours is registered now, so install directly (no deferring, nothing to stack on).
+                var err = await Register(false, defer: false);
+                return err;
+            }
+            catch (Exception e) { return e.Message; }
         }
 
         /// <summary>If Beam was opened from the Share window, returns what was shared (and tells Windows it's handled).</summary>
@@ -1618,10 +1975,12 @@ namespace Beam
 
         static string Glyph(string kind) => kind switch
         {
-            "android" or "iphone" => "",
-            "mac" or "chromebook" => "",
-            "windows" => "",
-            "ipad" => "",
+            "android" or "iphone" or "phone" => "",
+            "mac" or "chromebook" or "laptop" => "",
+            "windows" or "desktop" => "",
+            "ipad" or "tablet" => "",
+            "allinone" => "\uE7F4",                     // monitor
+            "mini" or "studio" or "tower" => "\uE977",  // PC
             _ => "",
         };
 
@@ -2139,6 +2498,21 @@ namespace Beam
         }
     }
 
+    /// <summary>Fonts made once and reused: the cards redraw many times a second, and making fonts each time is slow.</summary>
+    static class Fonts
+    {
+        static readonly Dictionary<(string, float, FontStyle), Font> cache = new();
+        public static Font Get(string family, float px, FontStyle style = FontStyle.Regular)
+        {
+            px = (float)Math.Round(px, 1);
+            lock (cache)
+            {
+                if (!cache.TryGetValue((family, px, style), out var f)) cache[(family, px, style)] = f = new Font(family, px, style, GraphicsUnit.Pixel);
+                return f;
+            }
+        }
+    }
+
     sealed class RequestCard : Form
     {
         /// <summary>What the page tells us about a request (all optional: older pages only send title/body).</summary>
@@ -2306,9 +2680,21 @@ namespace Beam
                 if (t >= 1) { moveAt = -1; y = toY; }
             }
             if (x != Location.X || y != Location.Y) Location = new Point(x, y);
-            // Moving: ~60 fps. Just waiting: ~30 fps is plenty for the slow ripple.
-            anim.Interval = startAt >= 0 || moveAt >= 0 ? 15 : 33;
-            Invalidate(); // the ripple around the sender keeps moving while the card waits
+            bool moving = startAt >= 0 || moveAt >= 0;
+            // Moving: ~60 fps. Just waiting: the slow ripple only needs ~20 fps, and only around the sender's disc.
+            anim.Interval = moving ? 15 : 50;
+            if (moving) { Invalidate(); return; }
+            if (now - bornAt < RippleMs) { Invalidate(RippleArea()); return; }
+            // Waited a while: the ripple settles and the card stays still, costing nothing however long it waits.
+            Invalidate();
+            anim.Stop();
+        }
+
+        const double RippleMs = 20000;
+        Rectangle RippleArea()
+        {
+            float k = K, m = 16 * k, d = 44 * k, reach = d / 2 + 16 * k, c = m + d / 2;
+            return Rectangle.Inflate(new Rectangle((int)(c - reach), (int)(c - reach), (int)(reach * 2), (int)(reach * 2)), 2, 2);
         }
 
         // ---------- mouse ----------
@@ -2349,10 +2735,12 @@ namespace Beam
 
         static string DeviceGlyph(string kind) => kind switch
         {
-            "android" or "iphone" => "",   // phone
-            "ipad" => "",                  // tablet
-            "mac" or "chromebook" => "",   // laptop
-            "windows" => "",               // monitor
+            "android" or "iphone" or "phone" => "",   // phone
+            "ipad" or "tablet" => "",                  // tablet
+            "mac" or "chromebook" or "laptop" => "",   // laptop
+            "windows" or "desktop" => "",               // monitor
+            "allinone" => "\uE7F4",                     // monitor
+            "mini" or "studio" or "tower" => "\uE977",  // PC
             _ => "",                       // globe (a browser)
         };
 
@@ -2386,7 +2774,7 @@ namespace Beam
         {
             var name = IconFont();
             if (name == "") return;
-            using var f = new Font(name, size, GraphicsUnit.Pixel);
+            var f = Fonts.Get(name, size);
             using var b = new SolidBrush(color);
             using var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
             g.DrawString(glyph, f, b, box, fmt);
@@ -2402,7 +2790,7 @@ namespace Beam
         {
             float k = K;
             g.Clear(Raised);
-            using var f = new Font("Segoe UI", 12f * k, GraphicsUnit.Pixel);
+            var f = Fonts.Get("Segoe UI", 12f * k);
             using var paper = new SolidBrush(Paper);
             g.DrawString(title, f, paper, new RectangleF(14 * k, 14 * k, Width - 28 * k, 40 * k));
             g.DrawString(body, f, Brushes.Gray, 14 * k, 56 * k);
@@ -2424,7 +2812,7 @@ namespace Beam
             float m = 16 * k;
             // Sender: a gradient disc with the device's icon and a slow ripple (the same as the web card).
             float d = 44 * k, cx = m + d / 2, cy = m + d / 2;
-            if (!Calm)
+            if (!Calm && clock.Elapsed.TotalMilliseconds - bornAt < RippleMs)
             {
                 double now = clock.Elapsed.TotalMilliseconds - bornAt;
                 for (int i = 0; i < 2; i++)
@@ -2442,9 +2830,9 @@ namespace Beam
 
             // Who, and what they want to send.
             float left = m + d + 14 * k, right = Width - m;
-            using var nameFont = new Font("Segoe UI Semibold", 14f * k, GraphicsUnit.Pixel);
-            using var subFont = new Font("Segoe UI", 12.5f * k, GraphicsUnit.Pixel);
-            using var smallFont = new Font("Segoe UI", 12f * k, GraphicsUnit.Pixel);
+            var nameFont = Fonts.Get("Segoe UI Semibold", 14f * k);
+            var subFont = Fonts.Get("Segoe UI", 12.5f * k);
+            var smallFont = Fonts.Get("Segoe UI", 12f * k);
             using var paper = new SolidBrush(Paper);
             using var dim = new SolidBrush(Dim);
             using var oneLine = new StringFormat(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter };
@@ -2487,12 +2875,12 @@ namespace Beam
             }
 
             // Buttons: Decline (quiet, turns red on hover), Accept (Beam blue, glows on hover).
-            using var btnFont = new Font("Segoe UI Semibold", 13f * k, GraphicsUnit.Pixel);
+            var btnFont = Fonts.Get("Segoe UI Semibold", 13f * k);
             using var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
             DrawButton(g, decR, "Decline", "", false, btnFont, center);
             DrawButton(g, accR, "Accept", "", true, btnFont, center);
             // "Open Beam" link
-            using (var lf = new Font("Segoe UI", 12.5f * k, hover == "open" ? FontStyle.Underline : FontStyle.Regular, GraphicsUnit.Pixel))
+            var lf = Fonts.Get("Segoe UI", 12.5f * k, hover == "open" ? FontStyle.Underline : FontStyle.Regular);
             using (var lb = new SolidBrush(hover == "open" ? Paper : Signal))
             using (var lfmt = new StringFormat { LineAlignment = StringAlignment.Center })
                 g.DrawString("Open Beam", lf, lb, openR, lfmt);
@@ -2540,7 +2928,7 @@ namespace Beam
         // Animation: one ~60 fps timer drives entering, leaving, the bar, the badge pop and the shake.
         readonly System.Windows.Forms.Timer anim = new System.Windows.Forms.Timer { Interval = 15 };
         readonly Stopwatch clock = Stopwatch.StartNew();
-        double enterAt = -1, leaveAt = -1, popAt = -1, shakeAt = -1, lastStep;
+        double enterAt = -1, leaveAt = -1, popAt = -1, shakeAt = -1, lastStep, activeSince = -1;
         int baseX, baseY;
         public event Action Clicked;
 
@@ -2597,6 +2985,7 @@ namespace Beam
             if (!show || (ended && holdMs <= 0)) { SlideAway(); return; }
             if (newState != state)
             {
+                activeSince = newState == "active" ? Now : -1;
                 if (newState == "done") popAt = Now;
                 if (newState == "failed") { popAt = Now; shakeAt = Now; }
             }
@@ -2622,7 +3011,9 @@ namespace Beam
                     path.AddArc(w - r, h - r, r, r, 0, 90);
                     path.AddArc(0, h - r, r, r, 90, 90);
                     path.CloseFigure();
+                    var oldRegion = Region;
                     Region = new Region(path);
+                    oldRegion?.Dispose();
                 }
             }
             if (!Visible || leaveAt >= 0)
@@ -2681,7 +3072,10 @@ namespace Beam
             if (Math.Abs(pct - shownPct) < 0.0005) shownPct = pct;
             Invalidate();
             bool running = state == "active";
-            if (enterAt < 0 && leaveAt < 0 && shakeAt < 0 && shownPct == pct && !running && (popAt < 0 || now - popAt > 700)) anim.Stop();
+            bool busy = enterAt >= 0 || leaveAt >= 0 || shakeAt >= 0 || shownPct != pct || (popAt >= 0 && now - popAt <= 700);
+            // Only the "waiting" arc is moving: ~25 fps, and gentler still once it's been waiting a while.
+            anim.Interval = busy ? 15 : (activeSince >= 0 && now - activeSince > 20000 ? 80 : 40);
+            if (!busy && !running) anim.Stop();
             lastStep = now;
         }
 
@@ -2706,12 +3100,12 @@ namespace Beam
         {
             float k = K;
             g.Clear(BackColor);
-            using var font = new Font("Segoe UI", 13f * k, FontStyle.Regular, GraphicsUnit.Pixel);
+            var font = Fonts.Get("Segoe UI", 13f * k, FontStyle.Regular);
             using var paper = new SolidBrush(Color.FromArgb(237, 242, 250));
             g.DrawString(title + "  " + (int)Math.Floor(pct * 100) + "%", font, paper, 14 * k, 14 * k);
             g.DrawString(detail, font, Brushes.Gray, 14 * k, 34 * k);
             g.FillRectangle(Brushes.DimGray, 14 * k, ClientSize.Height - 18 * k, ClientSize.Width - 28 * k, 4 * k);
-            g.FillRectangle(new SolidBrush(Color.FromArgb(92, 200, 255)), 14 * k, ClientSize.Height - 18 * k, (float)((ClientSize.Width - 28 * k) * pct), 4 * k);
+            using (var bar = new SolidBrush(Color.FromArgb(92, 200, 255))) g.FillRectangle(bar, 14 * k, ClientSize.Height - 18 * k, (float)((ClientSize.Width - 28 * k) * pct), 4 * k);
         }
 
         void PaintCard(Graphics g)
@@ -2767,8 +3161,8 @@ namespace Beam
             }
 
             float left = pad + 36 * k + 12 * k, right = ClientSize.Width - pad;
-            using var titleFont = new Font("Segoe UI Semibold", 13.5f * k, FontStyle.Regular, GraphicsUnit.Pixel);
-            using var smallFont = new Font("Segoe UI", 12.5f * k, FontStyle.Regular, GraphicsUnit.Pixel);
+            var titleFont = Fonts.Get("Segoe UI Semibold", 13.5f * k, FontStyle.Regular);
+            var smallFont = Fonts.Get("Segoe UI", 12.5f * k, FontStyle.Regular);
             using var paper = new SolidBrush(Color.FromArgb(237, 242, 250));
             using var dim = new SolidBrush(Color.FromArgb(147, 161, 184));
             using var oneLine = new StringFormat(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter };
@@ -2991,7 +3385,7 @@ namespace Beam
                 }
                 // Start the installed copy (passing along any files to send) and step aside.
                 var pass = string.Join(" ", Array.ConvertAll(args, a => "\"" + a + "\"")) + " --installed";
-                Process.Start(new ProcessStartInfo(Exe, pass) { UseShellExecute = false });
+                Process.Start(new ProcessStartInfo(Exe, pass) { UseShellExecute = false })?.Dispose();
                 return true;
             }
             catch (Exception e)
@@ -3166,6 +3560,55 @@ namespace Beam
             }
             catch { }
             try { File.Delete(original); } catch { }
+        }
+    }
+
+    /// <summary>Beam's screens, built into the app (web/ in the repository). Answers the window's requests for
+    /// https://beam-app.example/... from those files, so nothing has to come from the internet to show Beam.</summary>
+    static class LocalPages
+    {
+        static Dictionary<string, string> names;
+        static Dictionary<string, string> Names()
+        {
+            if (names != null) return names;
+            var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var n in typeof(LocalPages).Assembly.GetManifestResourceNames())
+                if (n.StartsWith("Beam.web/", StringComparison.Ordinal)) d[n.Substring(9).Replace('\\', '/')] = n;
+            return names = d;
+        }
+        public static bool Has(string path) => Names().ContainsKey(path);
+
+        static string TypeOf(string path) => Path.GetExtension(path).ToLowerInvariant() switch
+        {
+            ".html" => "text/html; charset=utf-8",
+            ".js" => "text/javascript; charset=utf-8",
+            ".css" => "text/css; charset=utf-8",
+            ".svg" => "image/svg+xml",
+            ".png" => "image/png",
+            ".woff2" => "font/woff2",
+            ".json" => "application/json",
+            ".txt" => "text/plain; charset=utf-8",
+            _ => "application/octet-stream",
+        };
+
+        public static CoreWebView2WebResourceResponse Respond(CoreWebView2Environment env, string uri, Uri server)
+        {
+            string path = Uri.TryCreate(uri, UriKind.Absolute, out var u) ? Uri.UnescapeDataString(u.AbsolutePath).TrimStart('/') : "";
+            if (path == "") path = "index.html";
+            if (path.Contains("..") || !Names().TryGetValue(path, out var name))
+                return env.CreateWebResourceResponse(new MemoryStream(Encoding.UTF8.GetBytes("Not found")), 404, "Not Found", "Content-Type: text/plain");
+            var data = new MemoryStream();
+            using (var s = typeof(LocalPages).Assembly.GetManifestResourceStream(name)) s.CopyTo(data);
+            data.Position = 0;
+            string origin = server.GetLeftPart(UriPartial.Authority);
+            string ws = (server.Scheme == "https" ? "wss://" : "ws://") + server.Authority;
+            string headers =
+                "Content-Type: " + TypeOf(path) + "\r\n" +
+                "Cache-Control: no-cache\r\n" +
+                "X-Content-Type-Options: nosniff\r\n" +
+                // The same rules the server's copy has, plus permission to talk to the server.
+                "Content-Security-Policy: default-src 'self'; connect-src 'self' " + origin + " " + ws + " blob:; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'";
+            return env.CreateWebResourceResponse(data, 200, "OK", headers);
         }
     }
 }
